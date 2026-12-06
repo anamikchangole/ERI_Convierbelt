@@ -12,7 +12,7 @@ import {
 import { Download, Tag } from 'lucide-react';
 import { SectionGuide } from '../components/SectionGuide';
 import { usePreferences } from '../hooks/usePreferences';
-import { api, apiUrl } from '../services/api';
+import { api, authDownloadUrl } from '../services/api';
 import { ChartPoint } from '../types/conveyor';
 
 interface LiveMonitoringPageProps {
@@ -180,7 +180,7 @@ export const LiveMonitoringPage: React.FC<LiveMonitoringPageProps> = ({ liveHist
           <button disabled={!dbRows.length} onClick={handleLabelLatest} className="scada-btn-secondary">
             <Tag className="w-3.5 h-3.5" /> Save &amp; Label Reading
           </button>
-          <a href={apiUrl(`/telemetry/export.csv?minutes=${minutes}`)} className="scada-btn-primary">
+          <a href={authDownloadUrl(`/telemetry/export.csv?minutes=${minutes}`)} className="scada-btn-primary">
             <Download className="w-3.5 h-3.5" /> Download CSV
           </a>
         </div>

@@ -47,6 +47,10 @@ class Settings(BaseSettings):
     # Cybersecurity & Auth
     command_hmac_secret: str = "conveyorguard-local-dev-hmac-key-change-in-prod"
     operator_session_token: str = "CG-OP-LOCAL-2026"
+    auth_username: str = "admin"
+    auth_password: str = "ConveyorGuard@2026"
+    auth_token_ttl_hours: int = 24
+    auth_enforce_api: bool = False
     max_command_rate_per_sec: float = 5.0
     max_telemetry_rate_hz: float = 20.0
 

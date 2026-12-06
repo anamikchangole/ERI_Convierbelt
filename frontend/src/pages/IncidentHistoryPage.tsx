@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { CheckCircle, FileDown } from 'lucide-react';
 import { SectionGuide } from '../components/SectionGuide';
-import { api, apiUrl } from '../services/api';
+import { api, authDownloadUrl } from '../services/api';
 import { IncidentItem } from '../types/conveyor';
 
 export const IncidentHistoryPage: React.FC = () => {
@@ -35,7 +35,7 @@ export const IncidentHistoryPage: React.FC = () => {
   const handleExport = async (incId: string, fmt: string) => {
     const res = await api.generateReport(incId, fmt);
     setReportNotice(`Generated ${res.format} report: ${res.file_name}`);
-    window.open(apiUrl(`/reports/download/${res.report_id}`), '_blank');
+    window.open(authDownloadUrl(`/reports/download/${res.report_id}`), '_blank');
   };
 
   const totalCount = incidents.length;

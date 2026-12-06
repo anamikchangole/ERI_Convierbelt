@@ -7,6 +7,7 @@ import { usePreferences } from './hooks/usePreferences';
 import { ConveyorControlPage } from './pages/ConveyorControlPage';
 import { CybersecurityPage } from './pages/CybersecurityPage';
 import { IncidentHistoryPage } from './pages/IncidentHistoryPage';
+import { LoginPage } from './pages/LoginPage';
 import { LiveMonitoringPage } from './pages/LiveMonitoringPage';
 import { MechanicalDiagnosticsPage } from './pages/MechanicalDiagnosticsPage';
 import { OverviewPage } from './pages/OverviewPage';
@@ -15,7 +16,13 @@ import { SensorHealthPage } from './pages/SensorHealthPage';
 import { SettingsPage } from './pages/SettingsPage';
 import { SimulatorPage } from './pages/SimulatorPage';
 import { XaiAnalysisPage } from './pages/XaiAnalysisPage';
-import { api } from './services/api';
+import {
+  api,
+  clearAuthSession,
+  getAuthToken,
+  getAuthUser,
+  setAuthSession,
+} from './services/api';
 import { NavTab } from './types/conveyor';
 
 function playFaultChime() {
@@ -39,7 +46,13 @@ function playFaultChime() {
   }
 }
 
-export function App() {
+function AuthenticatedDashboard({
+  username,
+  onLogout,
+}: {
+  username: string;
+  onLogout: () => void;
+}) {
   const { prefs } = usePreferences();
   const [activeTab, setActiveTab] = useState<NavTab>('overview');
   const [toast, setToast] = useState<{ title: string; detail: string } | null>(null);
@@ -90,8 +103,10 @@ export function App() {
           liveState={liveState}
           wsConnected={wsConnected}
           simActive={simActive}
+          username={username}
           onQuickStop={handleQuickStop}
           onNavigate={setActiveTab}
+          onLogout={onLogout}
         />
 
         {toast && (
@@ -135,6 +150,62 @@ export function App() {
       </div>
     </div>
   );
+}
+
+export function App() {
+  const [authStatus, setAuthStatus] = useState<'checking' | 'unauthenticated' | 'authenticated'>(() =>
+    getAuthToken() ? 'checking' : 'unauthenticated'
+  );
+  const [username, setUsername] = useState<string>(() => getAuthUser() || 'admin');
+
+  useEffect(() => {
+    const handleExpired = () => {
+      clearAuthSession();
+      setAuthStatus('unauthenticated');
+    };
+    window.addEventListener('cg-auth-expired', handleExpired);
+
+    const token = getAuthToken();
+    if (token) {
+      api
+        .verifySession()
+        .then((res) => {
+          setUsername(res.username || 'admin');
+          setAuthStatus('authenticated');
+        })
+        .catch(() => {
+          clearAuthSession();
+          setAuthStatus('unauthenticated');
+        });
+    }
+
+    return () => window.removeEventListener('cg-auth-expired', handleExpired);
+  }, []);
+
+  const handleLoginSuccess = (token: string, user: string) => {
+    setAuthSession(token, user);
+    setUsername(user);
+    setAuthStatus('authenticated');
+  };
+
+  const handleLogout = () => {
+    clearAuthSession();
+    setAuthStatus('unauthenticated');
+  };
+
+  if (authStatus === 'checking') {
+    return (
+      <div className="min-h-screen bg-[#F5F6FA] dark:bg-black text-slate-600 dark:text-zinc-300 flex items-center justify-center text-sm font-medium">
+        Verifying operator session…
+      </div>
+    );
+  }
+
+  if (authStatus === 'unauthenticated') {
+    return <LoginPage onLoginSuccess={handleLoginSuccess} />;
+  }
+
+  return <AuthenticatedDashboard username={username} onLogout={handleLogout} />;
 }
 
 export default App;

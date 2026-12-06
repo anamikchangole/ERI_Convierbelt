@@ -1,5 +1,5 @@
 import React from 'react';
-import { Bell, Globe, Moon, Search, Settings, ShieldAlert, Sun, Volume2, VolumeX } from 'lucide-react';
+import { Bell, Globe, LogOut, Moon, Search, Settings, ShieldAlert, Sun, Volume2, VolumeX } from 'lucide-react';
 import { usePreferences } from '../hooks/usePreferences';
 import { LanguageCode } from '../i18n/translations';
 import { LiveState, NavTab } from '../types/conveyor';
@@ -9,16 +9,20 @@ interface TopStatusBarProps {
   liveState: LiveState | null;
   wsConnected: boolean;
   simActive: boolean;
+  username: string;
   onQuickStop: () => void;
   onNavigate: (tab: NavTab) => void;
+  onLogout: () => void;
 }
 
 export const TopStatusBar: React.FC<TopStatusBarProps> = ({
   liveState,
   wsConnected,
   simActive,
+  username,
   onQuickStop,
   onNavigate,
+  onLogout,
 }) => {
   const { prefs, resolvedTheme, updatePrefs, t } = usePreferences();
   const hwConn = liveState?.hardware_connection?.connected || false;
@@ -136,6 +140,15 @@ export const TopStatusBar: React.FC<TopStatusBarProps> = ({
         >
           <ShieldAlert className="w-3.5 h-3.5" />
           {t('estop')}
+        </button>
+
+        <button
+          onClick={onLogout}
+          title={`Signed in as ${username} — Sign out`}
+          className="px-3 py-2 rounded-2xl bg-white dark:bg-[#111113] border border-slate-200/80 dark:border-zinc-800 hover:bg-slate-50 dark:hover:bg-zinc-900 text-slate-600 dark:text-zinc-300 text-xs font-semibold inline-flex items-center gap-1.5 shadow-[0_2px_8px_rgba(15,23,42,0.02)]"
+        >
+          <LogOut className="w-3.5 h-3.5" />
+          <span className="hidden sm:inline">Logout</span>
         </button>
       </div>
     </header>

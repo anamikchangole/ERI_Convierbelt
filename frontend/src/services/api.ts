@@ -1,35 +1,109 @@
 const API_BASE = (import.meta.env.VITE_API_BASE || '/api').replace(/\/$/, '');
+const AUTH_TOKEN_KEY = 'cg_auth_token';
+const AUTH_USER_KEY = 'cg_auth_user';
+
+export function getAuthToken(): string | null {
+  try {
+    return localStorage.getItem(AUTH_TOKEN_KEY);
+  } catch {
+    return null;
+  }
+}
+
+export function getAuthUser(): string | null {
+  try {
+    return localStorage.getItem(AUTH_USER_KEY);
+  } catch {
+    return null;
+  }
+}
+
+export function setAuthSession(token: string, username: string): void {
+  try {
+    localStorage.setItem(AUTH_TOKEN_KEY, token);
+    localStorage.setItem(AUTH_USER_KEY, username);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function clearAuthSession(): void {
+  try {
+    localStorage.removeItem(AUTH_TOKEN_KEY);
+    localStorage.removeItem(AUTH_USER_KEY);
+  } catch {
+    // ignore storage errors
+  }
+}
 
 export function apiUrl(path: string): string {
   return `${API_BASE}${path.startsWith('/') ? path : `/${path}`}`;
 }
 
+export function authDownloadUrl(path: string): string {
+  const base = apiUrl(path);
+  const token = getAuthToken();
+  if (!token) return base;
+  const sep = base.includes('?') ? '&' : '?';
+  return `${base}${sep}token=${encodeURIComponent(token)}`;
+}
+
 export function getLiveWsUrl(): string {
+  const token = getAuthToken();
+  const suffix = token ? `?token=${encodeURIComponent(token)}` : '';
   if (import.meta.env.VITE_WS_URL) {
-    return import.meta.env.VITE_WS_URL;
+    return `${import.meta.env.VITE_WS_URL}${suffix}`;
   }
   if (/^https?:\/\//i.test(API_BASE)) {
     const url = new URL(API_BASE);
     const wsProto = url.protocol === 'https:' ? 'wss:' : 'ws:';
-    return `${wsProto}//${url.host}/ws/live`;
+    return `${wsProto}//${url.host}/ws/live${suffix}`;
   }
   const proto = window.location.protocol === 'https:' ? 'wss' : 'ws';
-  return `${proto}://${window.location.host}/ws/live`;
+  return `${proto}://${window.location.host}/ws/live${suffix}`;
 }
 
 async function request<T>(path: string, options?: RequestInit): Promise<T> {
+  const token = getAuthToken();
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    ...((options?.headers as Record<string, string>) || {}),
+  };
+  if (token && !headers.Authorization) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+
   const res = await fetch(apiUrl(path), {
-    headers: { 'Content-Type': 'application/json', ...(options?.headers || {}) },
     ...options,
+    headers,
   });
+
   if (!res.ok) {
+    if (res.status === 401 && path !== '/auth/login') {
+      clearAuthSession();
+      window.dispatchEvent(new Event('cg-auth-expired'));
+    }
     const text = await res.text();
-    throw new Error(text || `HTTP ${res.status}`);
+    let message = text || `HTTP ${res.status}`;
+    try {
+      const parsed = JSON.parse(text);
+      if (parsed?.detail) message = String(parsed.detail);
+    } catch {
+      // keep raw text
+    }
+    throw new Error(message);
   }
   return res.json() as Promise<T>;
 }
 
 export const api = {
+  login: (username: string, password: string) =>
+    request<{ token: string; username: string; role: string; expires_at: number }>('/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ username, password }),
+    }),
+  verifySession: () =>
+    request<{ authenticated: boolean; username: string; role: string; expires_at: number }>('/auth/verify'),
   getState: () => request<any>('/state'),
   listPorts: () => request<any>('/hardware/ports'),
   connectSerial: (port: string, baud_rate = 115200) =>

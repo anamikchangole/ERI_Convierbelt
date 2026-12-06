@@ -310,3 +310,36 @@ def test_websocket_calibration_and_csv_export():
         r_reset = client.post("/api/system/reset-all")
         assert r_reset.status_code == 200
         assert client.get("/api/state").json()["live"] == {}
+
+
+def test_auth_login_verify_and_enforcement():
+    orig_enforce = settings.auth_enforce_api
+    try:
+        with TestClient(app) as client:
+            # Invalid credentials rejected
+            r_bad = client.post("/api/auth/login", json={
+                "username": settings.auth_username,
+                "password": "wrong-password",
+            })
+            assert r_bad.status_code == 401
+
+            # Valid credentials issue signed bearer token
+            r_ok = client.post("/api/auth/login", json={
+                "username": settings.auth_username,
+                "password": settings.auth_password,
+            })
+            assert r_ok.status_code == 200
+            token = r_ok.json()["token"]
+            assert r_ok.json()["username"] == settings.auth_username
+
+            # Verify valid & invalid tokens
+            assert client.get("/api/auth/verify", headers={"Authorization": f"Bearer {token}"}).status_code == 200
+            assert client.get("/api/auth/verify", headers={"Authorization": "Bearer invalid.token"}).status_code == 401
+
+            # Optional API enforcement blocks unauthenticated /api/state, allows with Bearer token & /api/health
+            settings.auth_enforce_api = True
+            assert client.get("/api/health").status_code == 200
+            assert client.get("/api/state").status_code == 401
+            assert client.get("/api/state", headers={"Authorization": f"Bearer {token}"}).status_code == 200
+    finally:
+        settings.auth_enforce_api = orig_enforce

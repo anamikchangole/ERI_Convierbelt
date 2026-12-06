@@ -6,13 +6,18 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
 
-from fastapi import APIRouter, Depends, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
 from pymongo import ASCENDING, DESCENDING
 from pymongo.database import Database
 
 from backend.config import settings
+from backend.cybersecurity.auth import (
+    authenticate_credentials,
+    create_access_token,
+    verify_access_token,
+)
 from backend.database.models import Incident, coerce_utc, utcnow
 from backend.database.session import get_database, get_db
 from backend.diagnostics.safety_engine import SafetyEngine
@@ -26,6 +31,11 @@ from backend.simulation.simulator import SimulationEngine
 
 
 # --- Pydantic Request Schemas ---
+class LoginRequest(BaseModel):
+    username: str = Field(min_length=1, max_length=128)
+    password: str = Field(min_length=1, max_length=256)
+
+
 class ConnectRequest(BaseModel):
     port: Optional[str] = "AUTO"
     baud_rate: int = 115200
@@ -152,9 +162,54 @@ class RuntimeContainer:
         self.ws_hub.broadcast_threadsafe(state)
 
 
+_PUBLIC_API_PATHS = {"/api/health", "/api/auth/login"}
+
+
+def _extract_token(auth_header: Optional[str], query_token: Optional[str]) -> Optional[str]:
+    if auth_header and auth_header.lower().startswith("bearer "):
+        return auth_header.split(" ", 1)[1].strip()
+    return query_token
+
+
+def require_auth_if_enforced(request: Request) -> None:
+    if not settings.auth_enforce_api or request.url.path in _PUBLIC_API_PATHS:
+        return
+    token = _extract_token(request.headers.get("authorization"), request.query_params.get("token"))
+    if not verify_access_token(token):
+        raise HTTPException(status_code=401, detail="Authentication required")
+
+
 runtime = RuntimeContainer()
-router = APIRouter(prefix="/api")
+router = APIRouter(prefix="/api", dependencies=[Depends(require_auth_if_enforced)])
 ws_router = APIRouter()
+
+
+@router.post("/auth/login")
+def login(req: LoginRequest):
+    if not authenticate_credentials(req.username, req.password):
+        raise HTTPException(status_code=401, detail="Invalid username or password")
+    username = req.username.strip()
+    token, expires_at = create_access_token(username)
+    return {
+        "token": token,
+        "username": username,
+        "role": "Operator",
+        "expires_at": expires_at,
+    }
+
+
+@router.get("/auth/verify")
+def verify_session(request: Request):
+    token = _extract_token(request.headers.get("authorization"), request.query_params.get("token"))
+    claims = verify_access_token(token)
+    if not claims:
+        raise HTTPException(status_code=401, detail="Session expired or invalid")
+    return {
+        "authenticated": True,
+        "username": claims.get("sub", settings.auth_username),
+        "role": claims.get("role", "Operator"),
+        "expires_at": claims.get("exp"),
+    }
 
 
 @router.get("/health")
@@ -883,6 +938,11 @@ def simulation_step_once():
 # --- Live WebSocket ---
 @ws_router.websocket("/ws/live")
 async def websocket_live(websocket: WebSocket):
+    if settings.auth_enforce_api:
+        token = _extract_token(websocket.headers.get("authorization"), websocket.query_params.get("token"))
+        if not verify_access_token(token):
+            await websocket.close(code=1008)
+            return
     await runtime.ws_hub.connect(websocket)
     try:
         state = runtime.safety_engine.sync_from_db(get_database())

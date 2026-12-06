@@ -24,6 +24,8 @@ class MotorController:
         "START_DEMO",
         "STOP_DEMO",
         "QUERY_DEMO_STATE",
+        "ACK_OFFLINE_INCIDENT",
+        "SYNC_OFFLINE_INCIDENTS",
     }
 
     def __init__(self, serial_manager: SerialManager):

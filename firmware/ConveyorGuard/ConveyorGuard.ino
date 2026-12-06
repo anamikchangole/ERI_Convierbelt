@@ -22,10 +22,12 @@
 #include "sensors.h"
 #include "motor_protection.h"
 #include "comms_protocol.h"
+#include "incident_recorder.h"
 
 SensorManager sensorManager;
 MotorProtectionController motorController;
 CommsProtocol commsProtocol;
+OfflineIncidentRecorder incidentRecorder;
 
 unsigned long lastTelemetryMs = 0;
 
@@ -55,6 +57,8 @@ void setup() {
   // Initialize hardware motor protection FIRST so motor stays safely OFF at boot
   motorController.begin();
   commsProtocol.begin();
+  incidentRecorder.begin(commsProtocol.getBootEpoch());
+  motorController.attachIncidentRecorder(&incidentRecorder);
 
   // Initialize sensors (MPU6500 @ 0x68, Dual DS18B20 @ GPIO4, A3144 Hall @ GPIO32)
   sensorManager.begin(DEFAULT_PULSES_PER_REV);
@@ -86,6 +90,8 @@ void setup() {
   Serial.print(operatingModeStr(motorController.getOperatingMode()));
   Serial.print("\",\"standalone_enabled\":");
   Serial.print(motorController.isStandaloneEnabled() ? "true" : "false");
+  Serial.print(",\"offline_incidents_pending\":");
+  Serial.print(incidentRecorder.getPendingCount());
   Serial.print(",\"system_state\":\"");
   Serial.print(systemStateStr(motorController.getSystemState()));
   Serial.println("\",\"motor_status\":\"STOPPED\",\"hardware_armed\":false}");
@@ -95,7 +101,7 @@ void loop() {
   esp_task_wdt_reset();
 
   // 1. Poll and validate incoming signed serial commands (optional in STANDALONE, required in WEBSITE_CONTROLLED)
-  commsProtocol.pollSerialCommands(sensorManager, motorController);
+  commsProtocol.pollSerialCommands(sensorManager, motorController, &incidentRecorder);
 
   // 2. Non-blocking sensor acquisition (pass minRpm, motor running state, and vibration limit)
   sensorManager.update(
@@ -108,13 +114,14 @@ void loop() {
   // 3. Poll deliberate local operator button (onboard BOOT GPIO0 after startup settle)
   motorController.pollLocalEnableButton(sensorManager);
 
-  // 4. Autonomous local hardware fault evaluation + 4-second demo timer
+  // 4. Autonomous local hardware fault evaluation + offline incident capture + 4s demo timer
   motorController.evaluateProtection(sensorManager);
 
-  // 5. Emit periodic structured JSON telemetry at 5 Hz regardless of backend connectivity
+  // 5. Emit periodic structured JSON telemetry at 5 Hz and sync queued offline incidents
   unsigned long now = millis();
   if (now - lastTelemetryMs >= TELEMETRY_INTERVAL_MS) {
     lastTelemetryMs = now;
-    commsProtocol.sendTelemetry(sensorManager, motorController);
+    commsProtocol.sendTelemetry(sensorManager, motorController, &incidentRecorder);
   }
+  commsProtocol.maybeSyncOfflineIncident(incidentRecorder);
 }

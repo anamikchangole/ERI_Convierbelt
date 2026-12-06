@@ -60,8 +60,9 @@ function AuthenticatedDashboard({
     prefs.chartBufferSize
   );
   const prevFaultIdRef = useRef<string | null>(null);
+  const prevSyncedIdRef = useRef<string | null>(null);
 
-  // Trigger optional audible alarm & toast notification on new active incident
+  // Trigger optional audible alarm & toast notification on new active or synced offline incident
   useEffect(() => {
     const inc = liveState?.active_incident;
     if (inc && inc.incident_id !== prevFaultIdRef.current) {
@@ -77,6 +78,20 @@ function AuthenticatedDashboard({
       prevFaultIdRef.current = null;
     }
   }, [liveState?.active_incident?.incident_id, prefs.audibleAlerts, prefs.toastNotifications]);
+
+  useEffect(() => {
+    const synced = liveState?.last_synced_incident;
+    if (synced && synced.incident_id !== prevSyncedIdRef.current) {
+      prevSyncedIdRef.current = synced.incident_id;
+      refreshState();
+      if (prefs.toastNotifications) {
+        setToast({
+          title: `Offline Fault Synced (${synced.category})`,
+          detail: `${synced.probable_subtype} · ${synced.incident_id}`,
+        });
+      }
+    }
+  }, [liveState?.last_synced_incident?.incident_id, prefs.toastNotifications]);
 
   const simActive = Boolean(simStatus?.active);
   const hwDemoActive = Boolean(hardwareDemo?.active || (hardwareDemo?.demo_state && hardwareDemo.demo_state !== 'IDLE'));

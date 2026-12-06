@@ -113,6 +113,7 @@ export const IncidentHistoryPage: React.FC<{ onRefresh?: () => void }> = ({ onRe
                 <th className="py-2.5 px-3 font-semibold">Case ID</th>
                 <th className="py-2.5 px-3 font-semibold">Type</th>
                 <th className="py-2.5 px-3 font-semibold">What Happened</th>
+                <th className="py-2.5 px-3 font-semibold">Time</th>
                 <th className="py-2.5 px-3 font-semibold">Urgency</th>
                 <th className="py-2.5 px-3 font-semibold">Repeats</th>
                 <th className="py-2.5 px-3 font-semibold">Status</th>
@@ -127,9 +128,19 @@ export const IncidentHistoryPage: React.FC<{ onRefresh?: () => void }> = ({ onRe
                     selected?.incident_id === inc.incident_id ? 'bg-indigo-50/60 dark:bg-[#4F39F6]/15' : ''
                   }`}
                 >
-                  <td className="py-3 px-3 font-mono font-semibold text-[#4F39F6] dark:text-indigo-400">{inc.incident_id}</td>
+                  <td className="py-3 px-3 font-mono font-semibold text-[#4F39F6] dark:text-indigo-400">
+                    <div>{inc.incident_id}</div>
+                    {inc.offline_recorded && (
+                      <span className="inline-block mt-0.5 text-[10px] px-1.5 py-0.5 rounded bg-indigo-100 dark:bg-indigo-500/20 text-indigo-700 dark:text-indigo-300">
+                        OFFLINE SYNCED
+                      </span>
+                    )}
+                  </td>
                   <td className="py-3 px-3 text-slate-600 dark:text-slate-300">{inc.category}</td>
                   <td className="py-3 px-3 text-slate-900 dark:text-white font-semibold">{inc.probable_subtype}</td>
+                  <td className="py-3 px-3 text-slate-500 dark:text-zinc-400 whitespace-nowrap font-mono text-[11px]">
+                    {new Date(inc.timestamp).toLocaleString()}
+                  </td>
                   <td className="py-3 px-3">
                     <span className={inc.severity === 'CRITICAL' ? 'pill-red' : 'pill-amber'}>
                       {inc.severity}
@@ -145,7 +156,7 @@ export const IncidentHistoryPage: React.FC<{ onRefresh?: () => void }> = ({ onRe
               ))}
               {incidents.length === 0 && (
                 <tr>
-                  <td colSpan={6} className="py-10 text-center text-slate-400 dark:text-zinc-500">
+                  <td colSpan={7} className="py-10 text-center text-slate-400 dark:text-zinc-500">
                     No problems logged yet—everything is clean!
                   </td>
                 </tr>
@@ -173,6 +184,14 @@ export const IncidentHistoryPage: React.FC<{ onRefresh?: () => void }> = ({ onRe
               </div>
 
               <div className="text-xs space-y-1.5 text-slate-600 dark:text-slate-300 bg-[#F8F9FD] dark:bg-zinc-900 p-3.5 border border-slate-200/70 dark:border-zinc-800 rounded-2xl">
+                <div><span className="text-slate-400">Recorded At:</span> <span className="font-mono text-slate-800 dark:text-slate-100">{new Date(selected.timestamp).toLocaleString()}</span></div>
+                {selected.offline_recorded && (
+                  <>
+                    <div><span className="text-slate-400">Offline ID:</span> <span className="font-mono font-semibold text-indigo-700 dark:text-indigo-300">{selected.offline_incident_id}</span></div>
+                    <div><span className="text-slate-400">ESP32 Uptime / Epoch:</span> <span className="font-mono text-slate-800 dark:text-slate-100">{selected.recorded_uptime_ms ?? '—'} ms · epoch {selected.recorded_boot_epoch ?? '—'}</span></div>
+                    <div><span className="text-slate-400">Synced At:</span> <span className="font-mono text-slate-800 dark:text-slate-100">{selected.synced_at ? new Date(selected.synced_at).toLocaleString() : '—'} ({selected.timestamp_source || 'SYNC'})</span></div>
+                  </>
+                )}
                 <div><span className="text-slate-400">Part Involved:</span> <span className="font-semibold text-slate-800 dark:text-slate-100">{selected.affected_component}</span></div>
                 {selected.scenario_run_id && (
                   <div><span className="text-slate-400">Scenario Run ID:</span> <span className="font-mono font-semibold text-slate-800 dark:text-slate-100">{selected.scenario_run_id}</span></div>

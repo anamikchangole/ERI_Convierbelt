@@ -51,6 +51,13 @@ class Incident:
     resolution_notes: Optional[str] = None
     scenario_run_id: Optional[str] = None
     simulated_evidence_json: Optional[Dict[str, Any]] = None
+    offline_recorded: bool = False
+    offline_incident_id: Optional[str] = None
+    recorded_boot_epoch: Optional[int] = None
+    recorded_uptime_ms: Optional[int] = None
+    synced_at: Optional[datetime] = None
+    timestamp_source: Optional[str] = None
+    operating_mode: Optional[str] = None
 
     @classmethod
     def from_doc(cls, doc: Dict[str, Any]) -> "Incident":
@@ -84,6 +91,13 @@ class Incident:
             resolution_notes=doc.get("resolution_notes"),
             scenario_run_id=doc.get("scenario_run_id"),
             simulated_evidence_json=doc.get("simulated_evidence_json"),
+            offline_recorded=bool(doc.get("offline_recorded", False)),
+            offline_incident_id=doc.get("offline_incident_id"),
+            recorded_boot_epoch=doc.get("recorded_boot_epoch"),
+            recorded_uptime_ms=doc.get("recorded_uptime_ms"),
+            synced_at=coerce_utc(doc.get("synced_at")),
+            timestamp_source=doc.get("timestamp_source"),
+            operating_mode=doc.get("operating_mode"),
         )
 
 

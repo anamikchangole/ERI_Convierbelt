@@ -116,4 +116,11 @@
 #define MAX_CMD_LINE_LEN                768
 #define CMD_REPLAY_CACHE_SIZE           16
 
+// --- Offline Incident Recorder & Persistent Queue (LittleFS) ---
+#define OFFLINE_INCIDENTS_FILE          "/incidents.jsonl"
+#define OFFLINE_INCIDENTS_TMP           "/incidents.tmp"
+#define OFFLINE_INCIDENT_MAX_QUEUE      24
+#define OFFLINE_SYNC_RETRY_INTERVAL_MS  1500UL
+#define STOPPED_SENSOR_FAULT_DEBOUNCE_MS 3000UL
+
 #endif // CONVEYORGUARD_CONFIG_H

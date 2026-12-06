@@ -4,6 +4,7 @@
 #include <Arduino.h>
 #include "config.h"
 #include "sensors.h"
+#include "incident_recorder.h"
 
 enum OperatingMode {
   OP_MODE_STANDALONE = 0,
@@ -122,6 +123,14 @@ public:
     _kickstartActive = false;
     _faultLatched = !_pwmInitialized;
     _genuineFaultActive = !_pwmInitialized;
+    _faultIncidentRecordedForLatch = false;
+    _hasSensorSnapshot = false;
+    _stoppedConfigFaultLogged = false;
+    _stoppedMpuFaultLogged = false;
+    _stoppedT1FaultLogged = false;
+    _stoppedT2FaultLogged = false;
+    _stoppedHallFaultLogged = false;
+    _stoppedSensorFaultStartMs = 0;
     _commTimeoutActive = false;
     _demoActive = false;
     _demoStateStr = "IDLE";
@@ -611,7 +620,28 @@ public:
     applyOutputs();
   }
 
+  void attachIncidentRecorder(OfflineIncidentRecorder* recorder) {
+    _incidentRecorder = recorder;
+  }
+
+  static String classifyFaultClass(const String& reason) {
+    if (reason.indexOf("CONFIG") >= 0 || reason.indexOf("MPU6500_UNEXPECTED_RESET") >= 0) {
+      return "SENSOR_CONFIG_FAULT";
+    }
+    if (reason.indexOf("SENSOR_FAILURE") >= 0 || reason.indexOf("PWM_") >= 0) {
+      return "SENSOR_FAULT";
+    }
+    if (reason.indexOf("COMM_TIMEOUT") >= 0) {
+      return "COMM_FAILURE";
+    }
+    return "MECHANICAL_FAULT";
+  }
+
   void latchFault(const String& reason, bool isGenuineHardwareFault = true) {
+    bool wasRunning = (_systemState == SYS_NORMAL_RUNNING || _systemState == SYS_DEMO_ACTIVE);
+    float preCmdRpm = _commandedRpm;
+    int preDuty = _appliedPwmDutyPct;
+
     _faultLatched = true;
     _standaloneEnabled = false;
     _kickstartActive = false;
@@ -629,6 +659,28 @@ public:
     _stallStartMs = 0;
     _vibFaultStartMs = 0;
     _systemState = SYS_FAULT_LATCHED;
+
+    if (isGenuineHardwareFault && !_faultIncidentRecordedForLatch && _incidentRecorder != nullptr) {
+      SensorTelemetry snap = _hasSensorSnapshot ? _lastSensorSnapshot : SensorTelemetry{};
+      _lastOfflineIncidentId = _incidentRecorder->recordGenuineFault(
+        reason,
+        classifyFaultClass(reason),
+        operatingModeStr(_operatingMode),
+        systemStateStr(_systemState),
+        motorStateStr(_systemState, preCmdRpm),
+        wasRunning,
+        preCmdRpm,
+        preDuty,
+        _thresholds.maxTempC,
+        _thresholds.maxVibrationRms,
+        _thresholds.maxRpm,
+        _thresholds.minRpm,
+        "MOTOR_STOP_LATCHED_BUZZER_ON",
+        snap
+      );
+      _faultIncidentRecordedForLatch = true;
+    }
+
     applyOutputs();
   }
 
@@ -656,6 +708,7 @@ public:
 
     _faultLatched = false;
     _genuineFaultActive = false;
+    _faultIncidentRecordedForLatch = false;
     _commTimeoutActive = false;
     _standaloneEnabled = false;
     _faultReason = "NONE";
@@ -682,10 +735,33 @@ public:
   // Autonomous local protection + non-blocking 4-second demonstration timer
   void evaluateProtection(SensorManager& sensors) {
     const SensorTelemetry& s = sensors.getData();
+    _lastSensorSnapshot = s;
+    _hasSensorSnapshot = true;
     uint8_t pulsesPerRev = sensors.getPulsesPerRev();
     bool mpuResetEvent = sensors.consumeMpuResetEvent();
     unsigned long now = millis();
     bool isRunning = (_systemState == SYS_NORMAL_RUNNING || _systemState == SYS_DEMO_ACTIVE);
+
+    // If PWM failed at boot before recorder attached, capture offline incident cleanly
+    if (_faultLatched && _genuineFaultActive && !_faultIncidentRecordedForLatch && _incidentRecorder != nullptr) {
+      _lastOfflineIncidentId = _incidentRecorder->recordGenuineFault(
+        _faultReason,
+        classifyFaultClass(_faultReason),
+        operatingModeStr(_operatingMode),
+        systemStateStr(_systemState),
+        motorStateStr(_systemState, 0.0f),
+        false,
+        0.0f,
+        0,
+        _thresholds.maxTempC,
+        _thresholds.maxVibrationRms,
+        _thresholds.maxRpm,
+        _thresholds.minRpm,
+        "MOTOR_DISABLED_INIT_FAULT",
+        s
+      );
+      _faultIncidentRecordedForLatch = true;
+    }
 
     // 1. Communication heartbeat timeout check (ONLY enforced in WEBSITE_CONTROLLED mode)
     if (_operatingMode == OP_MODE_WEBSITE_CONTROLLED && (isRunning || _heartbeatMonitoringEnabled)) {
@@ -708,7 +784,8 @@ public:
 
     // 1b. Unexpected MPU6500 reset or ACCEL_CONFIG 0x1C mismatch:
     //     - If motor is running: immediately latch fault & shut down motor.
-    //     - If motor is stopped: keep startup inhibited while MPU6500 reinitializes & recalibrates.
+    //     - If motor is stopped: keep startup inhibited while MPU6500 reinitializes & recalibrates,
+    //       and record a genuine SENSOR_CONFIG_FAULT offline incident once per episode.
     if (mpuResetEvent || !s.mpuConfigValid) {
       if (isRunning) {
         latchFault("MPU6500_UNEXPECTED_RESET_CONFIG_CHANGE", true);
@@ -717,6 +794,73 @@ public:
       _motorShutdownReason = s.mpuConfigMismatch
         ? "MPU6500_CONFIG_MISMATCH_REINIT_INHIBITED"
         : "MPU6500_RESET_REINIT_INHIBITED";
+      if (!_stoppedConfigFaultLogged && _incidentRecorder != nullptr && now > 2000UL) {
+        _lastOfflineIncidentId = _incidentRecorder->recordGenuineFault(
+          s.mpuConfigMismatch ? "MPU6500_CONFIG_MISMATCH_INHIBITED" : "MPU6500_RESET_INHIBITED",
+          "SENSOR_CONFIG_FAULT",
+          operatingModeStr(_operatingMode),
+          systemStateStr(_systemState),
+          motorStateStr(_systemState, _commandedRpm),
+          false,
+          _commandedRpm,
+          _appliedPwmDutyPct,
+          _thresholds.maxTempC,
+          _thresholds.maxVibrationRms,
+          _thresholds.maxRpm,
+          _thresholds.minRpm,
+          "STARTUP_INHIBITED_REINIT_MPU6500",
+          s
+        );
+        _stoppedConfigFaultLogged = true;
+      }
+    } else if (s.mpuConfigValid && s.mpuCalStatus == MPU_CAL_CALIBRATED && !s.mpuResetDetected) {
+      _stoppedConfigFaultLogged = false;
+    }
+
+    // Track genuine sensor hardware failures even while motor is STOPPED (edge-triggered after warmup)
+    if (!isRunning && now > (STOPPED_SENSOR_FAULT_DEBOUNCE_MS + 1500UL) && _incidentRecorder != nullptr) {
+      bool mpuBad = (s.mpu6500Status == SENSOR_DISCONNECTED || s.mpu6500Status == SENSOR_INIT_FAILED || s.mpu6500Status == SENSOR_INVALID_DATA);
+      bool t1Bad = (s.temp1Status == SENSOR_DISCONNECTED || s.temp1Status == SENSOR_INIT_FAILED || s.temp1Status == SENSOR_INVALID_DATA);
+      bool t2Bad = (s.temp2Status == SENSOR_DISCONNECTED || s.temp2Status == SENSOR_INIT_FAILED || s.temp2Status == SENSOR_INVALID_DATA);
+      bool hallBad = (s.hallStatus == SENSOR_STALE || s.hallStatus == SENSOR_INVALID_DATA);
+
+      if (mpuBad || t1Bad || t2Bad || hallBad) {
+        if (_stoppedSensorFaultStartMs == 0) _stoppedSensorFaultStartMs = now;
+        if (now - _stoppedSensorFaultStartMs >= STOPPED_SENSOR_FAULT_DEBOUNCE_MS) {
+          auto logStoppedSensor = [&](const char* reason, bool& loggedFlag) {
+            if (!loggedFlag) {
+              _lastOfflineIncidentId = _incidentRecorder->recordGenuineFault(
+                reason,
+                "SENSOR_FAULT",
+                operatingModeStr(_operatingMode),
+                systemStateStr(_systemState),
+                motorStateStr(_systemState, _commandedRpm),
+                false,
+                _commandedRpm,
+                _appliedPwmDutyPct,
+                _thresholds.maxTempC,
+                _thresholds.maxVibrationRms,
+                _thresholds.maxRpm,
+                _thresholds.minRpm,
+                "STARTUP_INHIBITED_SAFE_STOP",
+                s
+              );
+              loggedFlag = true;
+            }
+          };
+          if (mpuBad) logStoppedSensor("GENUINE_SENSOR_FAILURE_MPU6500", _stoppedMpuFaultLogged);
+          if (t1Bad) logStoppedSensor("GENUINE_SENSOR_FAILURE_DS18B20_1", _stoppedT1FaultLogged);
+          if (t2Bad) logStoppedSensor("GENUINE_SENSOR_FAILURE_DS18B20_2", _stoppedT2FaultLogged);
+          if (hallBad) logStoppedSensor("GENUINE_SENSOR_FAILURE_A3144", _stoppedHallFaultLogged);
+        }
+      } else {
+        _stoppedSensorFaultStartMs = 0;
+      }
+
+      if (!mpuBad) _stoppedMpuFaultLogged = false;
+      if (!t1Bad) _stoppedT1FaultLogged = false;
+      if (!t2Bad) _stoppedT2FaultLogged = false;
+      if (!hallBad) _stoppedHallFaultLogged = false;
     }
 
     // 2. Real hardware sensor faults ALWAYS take priority over any demo
@@ -821,6 +965,7 @@ public:
   const String& getActiveSubtype() const { return _activeSubtype; }
   const String& getScenarioRunId() const { return _scenarioRunId; }
   const String& getDemoStateStr() const { return _demoStateStr; }
+  const String& getLastOfflineIncidentId() const { return _lastOfflineIncidentId; }
   const IndicatorStates& getIndicators() const { return _indicators; }
   uint32_t getHeartbeatAgeMs() const { return millis() - _lastHeartbeatMs; }
 
@@ -880,6 +1025,18 @@ private:
   unsigned long _vibFaultStartMs = 0;
   unsigned long _demoStartMs = 0;
   uint32_t _demoDurationMs = DEMO_DURATION_MS;
+
+  OfflineIncidentRecorder* _incidentRecorder = nullptr;
+  bool _hasSensorSnapshot = false;
+  SensorTelemetry _lastSensorSnapshot;
+  bool _faultIncidentRecordedForLatch = false;
+  bool _stoppedConfigFaultLogged = false;
+  bool _stoppedMpuFaultLogged = false;
+  bool _stoppedT1FaultLogged = false;
+  bool _stoppedT2FaultLogged = false;
+  bool _stoppedHallFaultLogged = false;
+  unsigned long _stoppedSensorFaultStartMs = 0;
+  String _lastOfflineIncidentId = "";
 
   int rpmToPwmPct(float rpm) const {
     if (rpm <= 0.5f) return 0;

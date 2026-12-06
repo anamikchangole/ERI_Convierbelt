@@ -1292,3 +1292,218 @@ def test_mpu6500_register_mismatch_reset_and_idle_distinction():
     ))
     assert unsafe_idle["overall_healthy"] is False
     assert unsafe_idle["primary_fault"]["fault_subtype"] == "UNSAFE_IDLE_VIBRATION"
+
+
+def test_offline_incident_recording_sync_ack_dedup_reports_and_xai():
+    """Verify end-to-end offline ESP32 incident sync:
+    - Offline fault recorded while STOPPED/RUNNING and persisted across restarts (prior boot_epoch).
+    - AI/XAI + MongoDB persistence without fabricating unavailable sensors or fake RTC timestamps.
+    - Deduplication across duplicate sync retries and signed ACK_OFFLINE_INCIDENT dispatch.
+    - Distinction between Mechanical Fault, Sensor Config Fault, Sensor Hardware Fault.
+    - Downloadable PDF/HTML/JSON/CSV report generation for synced offline incidents.
+    """
+    sent = _setup_mock_esp32(connected=True)
+    try:
+        with TestClient(app) as client:
+            client.post("/api/system/reset-all")
+
+            # 1. Offline running mechanical overtemperature in STANDALONE mode (prior boot_epoch=4 before restart)
+            offline_mech = {
+                "type": "offline_incident",
+                "device_id": settings.device_id,
+                "offline_incident_id": f"{settings.device_id}:OFF-4-1",
+                "boot_epoch": 4,
+                "uptime_ms": 18420,
+                "fault_reason": "GENUINE_OVERTEMPERATURE_DS18B20_1",
+                "fault_class": "MECHANICAL_FAULT",
+                "operating_mode": "STANDALONE",
+                "system_state": "FAULT_LATCHED",
+                "motor_status": "STOPPED",
+                "motor_was_running": True,
+                "protective_action": "MOTOR_STOP_LATCHED_BUZZER_ON",
+                "thresholds": {
+                    "max_temp_c": 65.0,
+                    "max_vibration_rms": 1.80,
+                    "max_rpm": 180.0,
+                    "min_rpm": 20.0,
+                },
+                "readings": {
+                    "commanded_rpm": 120.0,
+                    "actual_rpm": 0.0,
+                    "pwm_duty": 0,
+                    "temperature": 68.5,
+                    "temperature_1": 69.2,
+                    "temperature_2": 67.8,
+                    "temperature_difference": 1.4,
+                    "temperature_1_status": "HEALTHY",
+                    "temperature_2_status": "HEALTHY",
+                    "vibration_rms": 0.21,
+                    "vibration_status": "OPERATIONAL_NORMAL",
+                    "acceleration_x": -0.2,
+                    "acceleration_y": 0.1,
+                    "acceleration_z": 9.79,
+                    "accel_magnitude": 9.80,
+                    "raw_accel_x": -167,
+                    "raw_accel_y": 84,
+                    "raw_accel_z": 8175,
+                    "mpu_who_am_i": "0x70",
+                    "mpu_accel_range_g": 4,
+                    "mpu_accel_config_reg": "0x08",
+                    "mpu_pwr_mgmt_1_reg": "0x01",
+                    "mpu_config_valid": True,
+                    "mpu_reset_detected": False,
+                    "mpu_reset_count": 0,
+                    "mpu_cal_status": "CALIBRATED",
+                    "mpu_gravity_baseline": 9.80,
+                    "hall_pulse_count": 32,
+                    "sensor_health": {"MPU6500": "HEALTHY", "DS18B20_1": "HEALTHY", "DS18B20_2": "HEALTHY", "A3144": "HEALTHY"},
+                },
+                "_esp_boot_epoch": 5,
+                "_esp_uptime_ms": 2100,
+            }
+            res1 = client.post("/api/incidents/sync-offline", json=offline_mech)
+            assert res1.status_code == 200
+            d1 = res1.json()
+            assert d1["status"] == "synced"
+            assert d1["created"] is True
+            assert d1["category"] == "Mechanical Fault"
+            assert d1["timestamp_source"] == "SYNC_TIME_ONLY_ESP32_RESTARTED_NO_RTC"
+            assert "ai_prediction" in d1 and "predicted_label" in d1["ai_prediction"]
+            assert "shap_explanation" in d1 and len(d1["shap_explanation"]["top_features"]) > 0
+            assert any(
+                c["cmd"] == "ACK_OFFLINE_INCIDENT"
+                and c["params"].get("offline_incident_id") == offline_mech["offline_incident_id"]
+                for c in sent
+            )
+
+            # 2. Duplicate retry with identical offline_incident_id MUST NOT create duplicate incident
+            sent.clear()
+            res_dup = client.post("/api/incidents/sync-offline", json=offline_mech)
+            assert res_dup.status_code == 200
+            d_dup = res_dup.json()
+            assert d_dup["status"] == "duplicate_acknowledged"
+            assert d_dup["created"] is False
+            assert d_dup["incident_id"] == d1["incident_id"]
+            assert any(c["cmd"] == "ACK_OFFLINE_INCIDENT" for c in sent)
+
+            # 3. Offline SENSOR_CONFIG_FAULT recorded while motor was STOPPED (same boot_epoch=5)
+            offline_cfg = {
+                "type": "offline_incident",
+                "device_id": settings.device_id,
+                "offline_incident_id": f"{settings.device_id}:OFF-5-2",
+                "boot_epoch": 5,
+                "uptime_ms": 3400,
+                "fault_reason": "MPU6500_CONFIG_MISMATCH_INHIBITED",
+                "fault_class": "SENSOR_CONFIG_FAULT",
+                "operating_mode": "STANDALONE",
+                "system_state": "STOPPED",
+                "motor_status": "STOPPED",
+                "motor_was_running": False,
+                "protective_action": "STARTUP_INHIBITED_REINIT_MPU6500",
+                "thresholds": {"max_temp_c": 65.0, "max_vibration_rms": 1.80, "max_rpm": 180.0, "min_rpm": 20.0},
+                "readings": {
+                    "commanded_rpm": 0.0,
+                    "actual_rpm": 0.0,
+                    "pwm_duty": 0,
+                    "temperature": 28.4,
+                    "temperature_1": 28.5,
+                    "temperature_2": 28.3,
+                    "temperature_difference": 0.2,
+                    "temperature_1_status": "HEALTHY",
+                    "temperature_2_status": "HEALTHY",
+                    "vibration_rms": 0.05,
+                    "vibration_status": "CALIBRATING",
+                    "acceleration_x": -6.4,
+                    "acceleration_y": 3.1,
+                    "acceleration_z": -17.2,
+                    "accel_magnitude": 18.61,
+                    "mpu_accel_range_g": 2,
+                    "mpu_accel_config_reg": "0x00",
+                    "mpu_config_valid": False,
+                    "mpu_reset_detected": True,
+                    "mpu_reset_count": 1,
+                    "mpu_cal_status": "CALIBRATING",
+                    "sensor_health": {"MPU6500": "INIT_FAILED", "DS18B20_1": "HEALTHY", "DS18B20_2": "HEALTHY", "A3144": "HEALTHY"},
+                },
+                "_esp_boot_epoch": 5,
+                "_esp_uptime_ms": 5400,
+            }
+            res2 = client.post("/api/incidents/sync-offline", json=offline_cfg)
+            assert res2.status_code == 200
+            d2 = res2.json()
+            assert d2["status"] == "synced"
+            assert d2["category"] == "Sensor Fault"
+            assert "0x1C" in client.get(f"/api/incidents/{d2['incident_id']}").json()["affected_component"]
+            assert d2["timestamp_source"] == "ESTIMATED_FROM_ESP32_UPTIME_OFFSET"
+
+            # 4. Offline DS18B20_2 disconnect while motor STOPPED (temperature_2=None preserved without fabrication)
+            offline_ds = {
+                "type": "offline_incident",
+                "device_id": settings.device_id,
+                "offline_incident_id": f"{settings.device_id}:OFF-5-3",
+                "boot_epoch": 5,
+                "uptime_ms": 6200,
+                "fault_reason": "GENUINE_SENSOR_FAILURE_DS18B20_2",
+                "fault_class": "SENSOR_FAULT",
+                "operating_mode": "STANDALONE",
+                "system_state": "STOPPED",
+                "motor_status": "STOPPED",
+                "motor_was_running": False,
+                "protective_action": "STARTUP_INHIBITED_SAFE_STOP",
+                "thresholds": {"max_temp_c": 65.0, "max_vibration_rms": 1.80, "max_rpm": 180.0, "min_rpm": 20.0},
+                "readings": {
+                    "commanded_rpm": 0.0,
+                    "actual_rpm": 0.0,
+                    "pwm_duty": 0,
+                    "temperature": 28.5,
+                    "temperature_1": 28.5,
+                    "temperature_2": None,
+                    "temperature_difference": None,
+                    "temperature_1_status": "HEALTHY",
+                    "temperature_2_status": "DISCONNECTED",
+                    "vibration_rms": 0.04,
+                    "acceleration_x": 0.0,
+                    "acceleration_y": 0.0,
+                    "acceleration_z": 9.81,
+                    "mpu_config_valid": True,
+                    "sensor_health": {"MPU6500": "HEALTHY", "DS18B20_1": "HEALTHY", "DS18B20_2": "DISCONNECTED", "A3144": "HEALTHY"},
+                },
+            }
+            res3 = client.post("/api/incidents/sync-offline", json=offline_ds)
+            assert res3.status_code == 200
+            d3 = res3.json()
+            assert d3["category"] == "Sensor Fault"
+            inc3 = client.get(f"/api/incidents/{d3['incident_id']}").json()
+            assert inc3["offline_recorded"] is True
+            assert inc3["readings_during"]["temperature_2"] is None
+
+            # Verify exact incident count (no duplicates) & offline metadata in list API
+            listed = client.get("/api/incidents").json()
+            assert listed["total"] == 3
+            assert all(item["offline_recorded"] is True for item in listed["items"])
+
+            # Verify downloadable PDF, HTML, JSON & CSV reports work for synced offline incident
+            for fmt in ("PDF", "HTML", "JSON", "CSV"):
+                rep = client.post(f"/api/reports/generate/{d1['incident_id']}?fmt={fmt}")
+                assert rep.status_code == 200
+                dl = client.get(f"/api/reports/download/{rep.json()['report_id']}")
+                assert dl.status_code == 200
+                if fmt == "JSON":
+                    rep_json = dl.json()
+                    assert rep_json["deterministic_evidence"]["offline_incident_id"] == offline_mech["offline_incident_id"]
+                    assert rep_json["deterministic_evidence"]["offline_recorded"] is True
+                    assert rep_json["ai_prediction"]["predicted_label"] == d1["ai_prediction"]["predicted_label"]
+                    assert len(rep_json["shap_explanation"]["top_features"]) > 0
+
+            # Verify direct serial-callback path handles offline packet + ACK cleanly
+            sent.clear()
+            serial_packet = {**offline_mech, "offline_incident_id": f"{settings.device_id}:OFF-5-99", "boot_epoch": 5, "uptime_ms": 7100, "_esp_boot_epoch": 5, "_esp_uptime_ms": 7500}
+            runtime._handle_offline_incident(serial_packet)
+            assert client.get("/api/incidents").json()["total"] == 4
+            assert any(
+                c["cmd"] == "ACK_OFFLINE_INCIDENT"
+                and c["params"].get("offline_incident_id") == serial_packet["offline_incident_id"]
+                for c in sent
+            )
+    finally:
+        _teardown_mock_esp32()

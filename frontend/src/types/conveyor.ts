@@ -69,6 +69,9 @@ export interface TelemetryPayload {
   genuine_fault_active?: boolean;
   fault_reason?: string;
   heartbeat_age_ms?: number;
+  offline_incidents_pending?: number;
+  offline_incidents_total?: number;
+  offline_storage_ready?: boolean;
 }
 
 export interface HardwareDemoStatus {
@@ -219,6 +222,14 @@ export interface LiveState {
     event_count: number;
     is_new: boolean;
   } | null;
+  last_synced_incident?: {
+    incident_id: string;
+    offline_incident_id: string;
+    category: string;
+    probable_subtype: string;
+    severity: string;
+    synced_at: string;
+  } | null;
   total_incidents: number;
   detection_latency_ms: number;
   hardware_connection: {
@@ -259,6 +270,13 @@ export interface IncidentItem {
   resolution_status: string;
   scenario_run_id?: string | null;
   simulated_evidence?: Record<string, any> | null;
+  offline_recorded?: boolean;
+  offline_incident_id?: string | null;
+  synced_at?: string | null;
+  recorded_boot_epoch?: number | null;
+  recorded_uptime_ms?: number | null;
+  timestamp_source?: string | null;
+  operating_mode?: string | null;
   ai_prediction?: Record<string, any>;
   shap_explanation?: Record<string, any>;
   deterministic_evidence?: Record<string, any>;

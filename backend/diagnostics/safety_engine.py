@@ -1,11 +1,12 @@
 import time
 import uuid
 from collections import deque
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Deque, Dict, List, Optional
 
 from pymongo import DESCENDING
 from pymongo.database import Database
+from pymongo.errors import DuplicateKeyError
 
 from backend.config import settings
 from backend.cybersecurity.ids_monitor import CyberSecurityMonitor
@@ -1057,3 +1058,283 @@ class SafetyEngine:
             },
         }
         return self.latest_state
+
+    @staticmethod
+    def _classify_offline_fault(fault_reason: str, fault_class: str) -> Dict[str, str]:
+        reason_u = fault_reason.upper()
+        cls_u = fault_class.upper()
+        if cls_u == "SENSOR_CONFIG_FAULT" or "CONFIG" in reason_u or "MPU6500_UNEXPECTED_RESET" in reason_u:
+            return {
+                "category": "Sensor Fault",
+                "subtype": f"MPU6500 — {fault_reason.replace('_', ' ').title()}",
+                "component": f"{settings.device_id}:MPU6500:0x68 (ACCEL_CONFIG 0x1C)",
+                "severity": "HIGH",
+            }
+        if cls_u == "SENSOR_FAULT" or "SENSOR_FAILURE" in reason_u or "PWM_" in reason_u:
+            comp = "Hardware Sensor Subsystem"
+            if "MPU6500" in reason_u:
+                comp = f"{settings.device_id}:MPU6500:0x68"
+            elif "DS18B20_1" in reason_u:
+                comp = f"{settings.device_id}:DS18B20_1:GPIO4"
+            elif "DS18B20_2" in reason_u:
+                comp = f"{settings.device_id}:DS18B20_2:GPIO4"
+            elif "A3144" in reason_u:
+                comp = f"{settings.device_id}:A3144:GPIO32"
+            elif "PWM" in reason_u:
+                comp = "BTS7960 LEDC PWM (GPIO25/26)"
+            return {
+                "category": "Sensor Fault",
+                "subtype": f"{fault_reason.replace('_', ' ').title()} (Offline)",
+                "component": comp,
+                "severity": "HIGH",
+            }
+        if cls_u == "COMM_FAILURE" or "COMM_TIMEOUT" in reason_u:
+            return {
+                "category": "Communication Failure",
+                "subtype": "Heartbeat Timeout Loss (Offline)",
+                "component": "USB Serial Control Link",
+                "severity": "HIGH",
+            }
+        comp = "12V DC Geared Motor & Conveyor Drive"
+        if "OVERTEMP" in reason_u:
+            comp = "Motor Casing / DS18B20 Thermal Zone"
+        elif "VIBRATION" in reason_u:
+            comp = "Conveyor Roller / Drive Bearings (MPU6500)"
+        elif "STALL" in reason_u:
+            comp = "Drive Shaft / A3144 Hall & BTS7960"
+        return {
+            "category": "Mechanical Fault",
+            "subtype": f"{fault_reason.replace('_', ' ').title()} (Offline)",
+            "component": comp,
+            "severity": "CRITICAL",
+        }
+
+    def process_offline_incident(
+        self,
+        packet: Dict[str, Any],
+        source_mode: str = "HARDWARE",
+    ) -> Dict[str, Any]:
+        """Persist a single ESP32 offline incident idempotently in MongoDB Atlas with full AI/XAI analysis."""
+        off_id = str(packet.get("offline_incident_id") or "").strip()
+        if not off_id:
+            return {"status": "rejected", "detail": "Missing offline_incident_id", "created": False}
+
+        device_id = str(packet.get("device_id") or settings.device_id)
+        fault_reason = str(packet.get("fault_reason") or "GENUINE_OFFLINE_FAULT")
+        fault_class = str(packet.get("fault_class") or "MECHANICAL_FAULT").upper()
+        op_mode = str(packet.get("operating_mode") or "STANDALONE").upper()
+        motor_was_running = bool(packet.get("motor_was_running", False))
+        protective_action = str(packet.get("protective_action") or "MOTOR_STOP_LATCHED_BUZZER_ON")
+        rec_boot_epoch = packet.get("boot_epoch")
+        rec_uptime_ms = packet.get("uptime_ms")
+        readings = dict(packet.get("readings") or {})
+        thresholds = dict(packet.get("thresholds") or {})
+
+        # Honest timestamp attribution (never fabricate historical wall-clock time across reboots)
+        synced_dt = datetime.now(timezone.utc)
+        curr_epoch = packet.get("_esp_boot_epoch")
+        curr_uptime = packet.get("_esp_uptime_ms")
+        if (
+            curr_epoch is not None
+            and rec_boot_epoch is not None
+            and rec_uptime_ms is not None
+            and curr_uptime is not None
+            and int(curr_epoch) > 0
+            and int(rec_boot_epoch) == int(curr_epoch)
+            and int(curr_uptime) >= int(rec_uptime_ms)
+        ):
+            occ_dt = synced_dt - timedelta(milliseconds=(int(curr_uptime) - int(rec_uptime_ms)))
+            ts_source = "ESTIMATED_FROM_ESP32_UPTIME_OFFSET"
+        else:
+            occ_dt = synced_dt
+            ts_source = "SYNC_TIME_ONLY_ESP32_RESTARTED_NO_RTC"
+
+        with db_session() as db:
+            existing = db["incidents"].find_one({"offline_incident_id": off_id})
+            if existing:
+                return {
+                    "status": "duplicate_acknowledged",
+                    "created": False,
+                    "incident_id": existing["incident_id"],
+                    "offline_incident_id": off_id,
+                    "synced_at": coerce_utc(existing.get("synced_at") or synced_dt).isoformat(),
+                    "timestamp_source": existing.get("timestamp_source", ts_source),
+                }
+
+            tel_for_ml = {
+                "commanded_rpm": readings.get("commanded_rpm", 0.0) or 0.0,
+                "actual_rpm": readings.get("actual_rpm", 0.0) or 0.0,
+                "temperature": readings.get("temperature"),
+                "temperature_1": readings.get("temperature_1"),
+                "temperature_2": readings.get("temperature_2"),
+                "temperature_difference": readings.get("temperature_difference"),
+                "vibration_rms": readings.get("vibration_rms", 0.0) or 0.0,
+                "acceleration_x": readings.get("acceleration_x", 0.0) or 0.0,
+                "acceleration_y": readings.get("acceleration_y", 0.0) or 0.0,
+                "acceleration_z": readings.get("acceleration_z", 9.81) or 9.81,
+                "pwm_duty": readings.get("pwm_duty", 0) or 0,
+                "motor_status": str(packet.get("motor_status") or ("RUNNING" if motor_was_running else "STOPPED")),
+                "sensor_health": readings.get("sensor_health") or {},
+            }
+            if tel_for_ml["temperature"] is None:
+                valid_t = [float(v) for v in (tel_for_ml["temperature_1"], tel_for_ml["temperature_2"]) if v is not None]
+                if valid_t:
+                    tel_for_ml["temperature"] = round(sum(valid_t) / len(valid_t), 2)
+
+            feature_dict = extract_feature_vector(tel_for_ml, temp_roc=0.0, comm_verified=1.0)
+            ml_result = self.ml_predictor.predict(feature_dict)
+            shap_result = self.shap_service.explain(
+                feature_dict=feature_dict,
+                scaled_vector=ml_result["scaled_vector"],
+                predicted_label=ml_result["predicted_label"],
+                class_index=ml_result["predicted_class_index"],
+                confidence=ml_result["confidence"],
+            )
+
+            meta = self._classify_offline_fault(fault_reason, fault_class)
+            inc_id = f"INC-{synced_dt.strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:4].upper()}"
+            ai_payload = {
+                "predicted_label": ml_result["predicted_label"],
+                "predicted_category": ml_result["predicted_category"],
+                "confidence": ml_result["confidence"],
+                "anomaly_score": ml_result["anomaly_score"],
+                "is_unknown_anomaly": ml_result["is_unknown_anomaly"],
+                "probabilities": ml_result["probabilities"],
+            }
+            det_evidence = {
+                "offline_recorded": True,
+                "offline_incident_id": off_id,
+                "fault_reason": fault_reason,
+                "fault_class": fault_class,
+                "operating_mode": op_mode,
+                "motor_was_running": motor_was_running,
+                "recorded_boot_epoch": rec_boot_epoch,
+                "recorded_uptime_ms": rec_uptime_ms,
+                "timestamp_source": ts_source,
+                "thresholds": thresholds,
+                "raw_imu_snapshot": {
+                    "raw_accel_x": readings.get("raw_accel_x"),
+                    "raw_accel_y": readings.get("raw_accel_y"),
+                    "raw_accel_z": readings.get("raw_accel_z"),
+                    "accel_magnitude": readings.get("accel_magnitude"),
+                    "mpu_accel_range_g": readings.get("mpu_accel_range_g"),
+                    "mpu_accel_config_reg": readings.get("mpu_accel_config_reg"),
+                    "mpu_pwr_mgmt_1_reg": readings.get("mpu_pwr_mgmt_1_reg"),
+                    "mpu_config_valid": readings.get("mpu_config_valid"),
+                    "mpu_cal_status": readings.get("mpu_cal_status"),
+                    "vibration_status": readings.get("vibration_status"),
+                },
+            }
+
+            prediction_id = uuid.uuid4().hex[:16]
+            db["ai_predictions"].insert_one(
+                {
+                    "prediction_id": prediction_id,
+                    "device_id": device_id,
+                    "timestamp": occ_dt,
+                    "source_mode": source_mode,
+                    "predicted_label": ml_result["predicted_label"],
+                    "confidence": ml_result["confidence"],
+                    "probabilities_json": ml_result["probabilities"],
+                    "anomaly_score": ml_result["anomaly_score"],
+                    "is_unknown_anomaly": ml_result["is_unknown_anomaly"],
+                    "model_version": ml_result["model_version"],
+                    "feature_vector_json": feature_dict,
+                }
+            )
+            db["xai_explanations"].insert_one(
+                {
+                    "prediction_id": prediction_id,
+                    "predicted_class": ml_result["predicted_label"],
+                    "base_value": shap_result["base_value"],
+                    "top_features_json": shap_result["top_features"],
+                    "human_explanation": shap_result["human_explanation"],
+                    "recommended_action": shap_result["recommended_action"],
+                    "timestamp": occ_dt,
+                }
+            )
+
+            stop_confirmed = (
+                str(packet.get("motor_status") or "STOPPED") in ("STOPPED", "FAULT_LATCHED")
+                and int(readings.get("pwm_duty", 0) or 0) == 0
+                and float(readings.get("actual_rpm", 0.0) or 0.0) <= 0.5
+            )
+            inc_doc = {
+                "incident_id": inc_id,
+                "offline_incident_id": off_id,
+                "offline_recorded": True,
+                "recorded_boot_epoch": rec_boot_epoch,
+                "recorded_uptime_ms": rec_uptime_ms,
+                "synced_at": synced_dt,
+                "timestamp_source": ts_source,
+                "operating_mode": op_mode,
+                "device_id": device_id,
+                "timestamp": occ_dt,
+                "updated_at": synced_dt,
+                "source_mode": source_mode,
+                "category": meta["category"],
+                "probable_subtype": meta["subtype"],
+                "affected_component": meta["component"],
+                "severity": meta["severity"],
+                "dedup_key": f"OFFLINE:{off_id}",
+                "scenario_run_id": None,
+                "is_active": True,
+                "event_count": 1,
+                "readings_before_json": None,
+                "readings_during_json": readings,
+                "trend_history_json": None,
+                "deterministic_evidence_json": det_evidence,
+                "simulated_evidence_json": None,
+                "security_evidence_json": None,
+                "ai_prediction_json": ai_payload,
+                "shap_explanation_json": shap_result,
+                "protective_action": protective_action,
+                "detection_latency_ms": 0.0,
+                "stop_command_issued": False,
+                "motor_stop_confirmed": stop_confirmed,
+                "recommended_action": shap_result.get("recommended_action")
+                or "Inspect affected hardware subsystem and clear fault latch locally via long-press BOOT (1.5s) or RESET_FAULT.",
+                "resolution_status": "OPEN",
+                "resolved_at": None,
+                "resolution_notes": None,
+            }
+            try:
+                db["incidents"].insert_one(inc_doc)
+            except DuplicateKeyError:
+                existing = db["incidents"].find_one({"offline_incident_id": off_id})
+                return {
+                    "status": "duplicate_acknowledged",
+                    "created": False,
+                    "incident_id": existing["incident_id"] if existing else inc_id,
+                    "offline_incident_id": off_id,
+                    "synced_at": synced_dt.isoformat(),
+                    "timestamp_source": ts_source,
+                }
+
+            total_incidents = db["incidents"].count_documents({})
+
+        if self.latest_state:
+            self.latest_state["total_incidents"] = total_incidents
+            self.latest_state["last_synced_incident"] = {
+                "incident_id": inc_id,
+                "offline_incident_id": off_id,
+                "category": meta["category"],
+                "probable_subtype": meta["subtype"],
+                "severity": meta["severity"],
+                "synced_at": synced_dt.isoformat(),
+            }
+
+        return {
+            "status": "synced",
+            "created": True,
+            "incident_id": inc_id,
+            "offline_incident_id": off_id,
+            "category": meta["category"],
+            "probable_subtype": meta["subtype"],
+            "severity": meta["severity"],
+            "synced_at": synced_dt.isoformat(),
+            "occurrence_timestamp": occ_dt.isoformat(),
+            "timestamp_source": ts_source,
+            "ai_prediction": ai_payload,
+            "shap_explanation": shap_result,
+        }

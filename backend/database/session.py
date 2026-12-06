@@ -68,6 +68,7 @@ def init_db() -> None:
     db["machine_status"].create_index([("device_id", ASCENDING)])
 
     db["incidents"].create_index([("incident_id", ASCENDING)], unique=True)
+    db["incidents"].create_index([("offline_incident_id", ASCENDING)], unique=True, sparse=True, name="ux_incidents_offline_id")
     db["incidents"].create_index([("timestamp", DESCENDING)])
     db["incidents"].create_index([("resolution_status", ASCENDING)])
     db["incidents"].create_index(

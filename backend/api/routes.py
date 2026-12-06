@@ -1,6 +1,7 @@
 import asyncio
 import csv
 import io
+import threading
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -160,6 +161,9 @@ class TelemetryIngestRequest(BaseModel):
     fault_reason: Optional[str] = None
     sensor_health: Optional[Dict[str, str]] = None
     heartbeat_age_ms: int = 200
+    offline_incidents_pending: Optional[int] = None
+    offline_incidents_total: Optional[int] = None
+    offline_storage_ready: Optional[bool] = None
     auth_token: Optional[str] = None
 
 
@@ -199,9 +203,11 @@ class RuntimeContainer:
 
     def __init__(self):
         self.ws_hub = WebSocketHub()
+        self._offline_sync_lock = threading.Lock()
         self.serial_manager = SerialManager(
             on_telemetry=self._handle_hardware_telemetry,
             on_boot=self._handle_esp32_boot,
+            on_offline_incident=self._handle_offline_incident,
         )
         self.motor_controller = MotorController(self.serial_manager)
         self.safety_engine = SafetyEngine(self.motor_controller)
@@ -256,6 +262,18 @@ class RuntimeContainer:
         state["hardware_demo"] = self.hardware_demo.get_status()
         state["command_acknowledgement"] = self.hardware_demo.last_ack or self.serial_manager.last_ack
         self.ws_hub.broadcast_threadsafe(state)
+
+    def _handle_offline_incident(self, packet: Dict[str, Any]) -> None:
+        with self._offline_sync_lock:
+            result = self.safety_engine.process_offline_incident(packet, source_mode="HARDWARE")
+            if result.get("status") in ("synced", "duplicate_acknowledged"):
+                self.serial_manager.send_command(
+                    "ACK_OFFLINE_INCIDENT",
+                    params={"offline_incident_id": result["offline_incident_id"]},
+                    wait_for_ack=True,
+                )
+            if result.get("created") and self.safety_engine.latest_state:
+                self.ws_hub.broadcast_threadsafe(self.safety_engine.latest_state)
 
     def _handle_sim_telemetry(self, telemetry: Dict[str, Any], cyber_trigger: Optional[str]) -> None:
         state = self.safety_engine.process_telemetry(
@@ -970,10 +988,34 @@ def list_incidents(
                 "security_evidence": i.get("security_evidence_json"),
                 "readings_before": i.get("readings_before_json"),
                 "readings_during": i.get("readings_during_json"),
+                "offline_recorded": bool(i.get("offline_recorded", False)),
+                "offline_incident_id": i.get("offline_incident_id"),
+                "synced_at": coerce_utc(i["synced_at"]).isoformat() if i.get("synced_at") else None,
+                "recorded_boot_epoch": i.get("recorded_boot_epoch"),
+                "recorded_uptime_ms": i.get("recorded_uptime_ms"),
+                "timestamp_source": i.get("timestamp_source"),
+                "operating_mode": i.get("operating_mode"),
             }
             for i in items
         ],
     }
+
+
+@router.post("/incidents/sync-offline")
+def sync_offline_incident(packet: Dict[str, Any]):
+    result = runtime.safety_engine.process_offline_incident(packet, source_mode="HARDWARE")
+    if result.get("status") == "rejected":
+        raise HTTPException(status_code=400, detail=result.get("detail", "Invalid offline incident packet"))
+    ack = None
+    if runtime.serial_manager.is_connected and result.get("status") in ("synced", "duplicate_acknowledged"):
+        ack = runtime.serial_manager.send_command(
+            "ACK_OFFLINE_INCIDENT",
+            params={"offline_incident_id": result["offline_incident_id"]},
+            wait_for_ack=True,
+        )
+    if result.get("created") and runtime.safety_engine.latest_state:
+        runtime.ws_hub.broadcast_threadsafe(runtime.safety_engine.latest_state)
+    return {**result, "serial_ack": ack}
 
 
 @router.get("/incidents/{incident_id}")
@@ -1008,6 +1050,13 @@ def get_incident(incident_id: str, db: Database = Depends(get_db)):
         "resolution_notes": i.get("resolution_notes"),
         "scenario_run_id": i.get("scenario_run_id"),
         "simulated_evidence": i.get("simulated_evidence_json"),
+        "offline_recorded": bool(i.get("offline_recorded", False)),
+        "offline_incident_id": i.get("offline_incident_id"),
+        "synced_at": coerce_utc(i["synced_at"]).isoformat() if i.get("synced_at") else None,
+        "recorded_boot_epoch": i.get("recorded_boot_epoch"),
+        "recorded_uptime_ms": i.get("recorded_uptime_ms"),
+        "timestamp_source": i.get("timestamp_source"),
+        "operating_mode": i.get("operating_mode"),
     }
 
 

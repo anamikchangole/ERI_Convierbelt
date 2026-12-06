@@ -38,9 +38,11 @@ class SerialManager:
         self,
         on_telemetry: Optional[Callable[[Dict[str, Any]], None]] = None,
         on_boot: Optional[Callable[[Dict[str, Any]], None]] = None,
+        on_offline_incident: Optional[Callable[[Dict[str, Any]], None]] = None,
     ):
         self.on_telemetry = on_telemetry
         self.on_boot = on_boot
+        self.on_offline_incident = on_offline_incident
         self._serial: Optional[serial.Serial] = None
         self._port: Optional[str] = None
         self._baud: int = settings.serial_baud_rate
@@ -393,6 +395,17 @@ class SerialManager:
                     self._last_boot_time = self._last_rx_time
                     if self.on_boot:
                         self.on_boot(packet)
+                elif pkt_type == "offline_incident":
+                    packet["_received_at"] = self._last_rx_time
+                    packet["_esp_boot_epoch"] = self._esp32_boot_epoch
+                    packet["_esp_uptime_ms"] = self._last_esp_uptime_ms
+                    if self.on_offline_incident:
+                        threading.Thread(
+                            target=self.on_offline_incident,
+                            args=(packet,),
+                            daemon=True,
+                            name="esp32-offline-sync",
+                        ).start()
                 elif pkt_type == "telemetry":
                     self._rx_count += 1
                     if "boot_epoch" in packet and packet.get("boot_epoch") is not None:

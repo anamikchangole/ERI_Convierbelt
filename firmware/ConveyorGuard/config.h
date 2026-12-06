@@ -90,10 +90,17 @@
 #define DEFAULT_MIN_MOTOR_RPM           20.0f
 #define DEFAULT_MAX_TEMP_C              65.0f
 #define DEFAULT_MAX_VIBRATION_RMS       1.80f   // m/s^2 dynamic RMS
-#define VIBRATION_START_SETTLE_MS       1000UL  // Ignore button-release / kickstart mechanical transient
-#define VIBRATION_SUSTAIN_MS            400UL   // Require sustained excess vibration while running
+#define IDLE_DISTURBANCE_VIB_RMS        0.45f   // Stationary handling vs calm idle threshold
+#define VIBRATION_START_SETTLE_MS       350UL   // Brief kickstart/switch-release window (severe >1.5x trips immediately)
 #define DEFAULT_STALL_TIMEOUT_MS        2500UL  // Commanded > 25 RPM but actual < 5 RPM
 #define DEFAULT_DEMO_SPEED_REDUCTION    0.65f   // Safe bounded speed factor during mech demo
+
+// --- MPU6500 Expected Register Config & Stationary Calibration ---
+#define MPU_EXPECTED_ACCEL_CONFIG       0x08    // AFS_SEL=1 -> +-4g (8192 LSB/g)
+#define MPU_CAL_SAMPLES                 25      // 500 ms stationary baseline @ 50 Hz
+#define MPU_CAL_MAX_SAMPLE_STEP         0.85f   // Max allowed sample step (m/s^2) while calibrating
+#define MPU_CAL_MIN_GRAVITY_MS2         7.50f
+#define MPU_CAL_MAX_GRAVITY_MS2         12.20f
 
 // --- Security / Command Validation ---
 // Provision real credentials in secrets.h (gitignored).

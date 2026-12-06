@@ -1187,3 +1187,108 @@ def test_standalone_operating_mode_protections_and_mode_switching():
             client.put("/api/calibration", json=cal)
     finally:
         _teardown_mock_esp32()
+
+
+def test_mpu6500_register_mismatch_reset_and_idle_distinction():
+    """Verify MPU6500 0x1C readback validation, unexpected reset handling,
+    gravity range mismatch detection (e.g. 9.26 -> 18.58 m/s^2), and
+    stationary idle disturbance vs operational vibration distinction.
+    """
+    mon = SensorHealthMonitor()
+
+    # 1. Valid ±4g configuration (0x1C = 0x08) with tilted gravity magnitude ~9.26 m/s^2 is healthy
+    ok = mon.evaluate(_hw_packet(
+        motor_status="STOPPED",
+        commanded_rpm=0.0,
+        actual_rpm=0.0,
+        acceleration_x=-3.22,
+        acceleration_y=1.51,
+        acceleration_z=-8.56,
+        accel_magnitude=9.28,
+        raw_accel_x=-2689,
+        raw_accel_y=1261,
+        raw_accel_z=-7150,
+        vibration_rms=0.04,
+        mpu_accel_range_g=4,
+        mpu_accel_config_reg="0x08",
+        mpu_pwr_mgmt_1_reg="0x01",
+        mpu_config_valid=True,
+        mpu_reset_detected=False,
+        mpu_cal_status="CALIBRATED",
+        mpu_gravity_baseline=9.28,
+        vibration_status="NORMAL_IDLE",
+    ))
+    assert ok["overall_healthy"] is True
+
+    # 2. ACCEL_CONFIG 0x1C mismatch (reset to 0x00 / ±2g) -> conclusive FAULT
+    bad_cfg = mon.evaluate(_hw_packet(
+        motor_status="STOPPED",
+        mpu_accel_range_g=2,
+        mpu_accel_config_reg="0x00",
+        mpu_config_valid=False,
+    ))
+    assert bad_cfg["overall_healthy"] is False
+    assert bad_cfg["primary_fault"]["status"] == "FAULT"
+    assert bad_cfg["primary_fault"]["fault_subtype"] == "ACCEL_CONFIG_MISMATCH"
+
+    # 3. Unexpected MPU6500 reset detected -> conclusive FAULT
+    rst = mon.evaluate(_hw_packet(
+        motor_status="RUNNING",
+        mpu_accel_range_g=4,
+        mpu_accel_config_reg="0x08",
+        mpu_config_valid=True,
+        mpu_reset_detected=True,
+        mpu_reset_count=1,
+    ))
+    assert rst["overall_healthy"] is False
+    assert rst["primary_fault"]["fault_subtype"] == "UNEXPECTED_SENSOR_RESET"
+
+    # 4. Scaled gravity anomaly while stationary (18.58 m/s^2 without register flag) -> SCALE_OR_RANGE_MISMATCH
+    doubled = mon.evaluate(_hw_packet(
+        motor_status="STOPPED",
+        acceleration_x=-6.41,
+        acceleration_y=3.11,
+        acceleration_z=-17.16,
+        accel_magnitude=18.58,
+        vibration_rms=0.22,
+        mpu_accel_range_g=4,
+        mpu_accel_config_reg="0x08",
+        mpu_config_valid=True,
+        mpu_reset_detected=False,
+        mpu_cal_status="CALIBRATED",
+    ))
+    assert doubled["overall_healthy"] is False
+    assert doubled["primary_fault"]["fault_subtype"] == "SCALE_OR_RANGE_MISMATCH"
+
+    # 5. Stationary idle handling disturbance (<= 1.80 m/s^2) is distinguished from sensor/running fault,
+    #    while unsafe idle vibration (> 1.80) flags UNSAFE_IDLE_VIBRATION.
+    idle_bump = mon.evaluate(_hw_packet(
+        motor_status="STOPPED",
+        commanded_rpm=0.0,
+        actual_rpm=0.0,
+        vibration_rms=0.85,
+        accel_magnitude=9.40,
+        mpu_accel_range_g=4,
+        mpu_accel_config_reg="0x08",
+        mpu_config_valid=True,
+        mpu_reset_detected=False,
+        mpu_cal_status="CALIBRATED",
+        vibration_status="IDLE_DISTURBANCE",
+    ))
+    assert idle_bump["overall_healthy"] is True
+
+    unsafe_idle = mon.evaluate(_hw_packet(
+        motor_status="STOPPED",
+        commanded_rpm=0.0,
+        actual_rpm=0.0,
+        vibration_rms=2.25,
+        accel_magnitude=10.10,
+        mpu_accel_range_g=4,
+        mpu_accel_config_reg="0x08",
+        mpu_config_valid=True,
+        mpu_reset_detected=False,
+        mpu_cal_status="CALIBRATED",
+        vibration_status="UNSAFE_IDLE_VIBRATION",
+    ))
+    assert unsafe_idle["overall_healthy"] is False
+    assert unsafe_idle["primary_fault"]["fault_subtype"] == "UNSAFE_IDLE_VIBRATION"

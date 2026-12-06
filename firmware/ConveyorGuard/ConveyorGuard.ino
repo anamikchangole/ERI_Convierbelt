@@ -97,14 +97,19 @@ void loop() {
   // 1. Poll and validate incoming signed serial commands (optional in STANDALONE, required in WEBSITE_CONTROLLED)
   commsProtocol.pollSerialCommands(sensorManager, motorController);
 
-  // 2. Non-blocking sensor acquisition (pass minRpm + PPR for speed-aware Hall timeout)
-  sensorManager.update(motorController.getCommandedRpm(), motorController.getThresholds().minRpm);
+  // 2. Non-blocking sensor acquisition (pass minRpm, motor running state, and vibration limit)
+  sensorManager.update(
+    motorController.getCommandedRpm(),
+    motorController.getThresholds().minRpm,
+    motorController.isMotorRunning(),
+    motorController.getThresholds().maxVibrationRms
+  );
 
   // 3. Poll deliberate local operator button (onboard BOOT GPIO0 after startup settle)
   motorController.pollLocalEnableButton(sensorManager);
 
   // 4. Autonomous local hardware fault evaluation + 4-second demo timer
-  motorController.evaluateProtection(sensorManager.getData(), sensorManager.getPulsesPerRev());
+  motorController.evaluateProtection(sensorManager);
 
   // 5. Emit periodic structured JSON telemetry at 5 Hz regardless of backend connectivity
   unsigned long now = millis();

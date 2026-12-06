@@ -286,15 +286,24 @@ public:
       return false;
     }
     if (!sensors.hasFreshHealthySensors()) {
-      rejectReason = "SENSORS_UNHEALTHY_OR_STALE: Local enable blocked until dual-DS18B20, MPU6500 & A3144 are healthy";
+      const SensorTelemetry& st = sensors.getData();
+      if (!st.mpuConfigValid || st.mpuResetDetected) {
+        rejectReason = "MPU6500_CONFIG_OR_RESET_INHIBIT: Waiting for verified ACCEL_CONFIG 0x1C";
+      } else if (st.mpuCalStatus != MPU_CAL_CALIBRATED) {
+        rejectReason = "MPU6500_CALIBRATING: Hold rig stationary for baseline stabilization";
+      } else {
+        rejectReason = "SENSORS_UNHEALTHY_OR_STALE: Local enable blocked until dual-DS18B20, MPU6500 & A3144 are healthy";
+      }
       _motorShutdownReason = rejectReason;
       return false;
     }
     const SensorTelemetry& s = sensors.getData();
     bool t1Over = (s.temp1Status == SENSOR_HEALTHY && !isnan(s.temperature1C) && s.temperature1C > _thresholds.maxTempC);
     bool t2Over = (s.temp2Status == SENSOR_HEALTHY && !isnan(s.temperature2C) && s.temperature2C > _thresholds.maxTempC);
-    if (t1Over || t2Over) {
-      rejectReason = "UNSAFE_PHYSICAL_LIMIT: Temperature exceeds safe threshold";
+    if (t1Over || t2Over || s.vibrationRms > _thresholds.maxVibrationRms) {
+      rejectReason = (s.vibrationRms > _thresholds.maxVibrationRms)
+        ? "STARTUP_BLOCKED_UNSAFE_VIBRATION: Physical vibration above safe threshold while idle"
+        : "UNSAFE_PHYSICAL_LIMIT: Temperature exceeds safe threshold";
       _motorShutdownReason = rejectReason;
       return false;
     }
@@ -335,7 +344,11 @@ public:
         return false;
       }
       if (!sensors.hasFreshHealthySensors()) {
-        rejectReason = "SENSORS_UNHEALTHY_OR_STALE: Fresh healthy dual-DS18B20, MPU6500 & Hall required";
+        rejectReason = "SENSORS_UNHEALTHY_OR_STALE: Fresh healthy dual-DS18B20, MPU6500 (calibrated 0x1C) & Hall required";
+        return false;
+      }
+      if (sensors.getData().vibrationRms > _thresholds.maxVibrationRms) {
+        rejectReason = "STARTUP_BLOCKED_UNSAFE_VIBRATION: Physical vibration exceeds safe threshold";
         return false;
       }
       _hardwareArmed = true;
@@ -388,7 +401,12 @@ public:
       return false;
     }
     if (!sensors.hasFreshHealthySensors()) {
-      rejectReason = "SENSORS_UNHEALTHY_OR_STALE: Cannot start motor without fresh healthy sensors";
+      rejectReason = "SENSORS_UNHEALTHY_OR_STALE: Cannot start motor without calibrated fresh healthy sensors";
+      _motorShutdownReason = rejectReason;
+      return false;
+    }
+    if (sensors.getData().vibrationRms > _thresholds.maxVibrationRms) {
+      rejectReason = "STARTUP_BLOCKED_UNSAFE_VIBRATION: Physical vibration exceeds safe threshold";
       _motorShutdownReason = rejectReason;
       return false;
     }
@@ -492,7 +510,12 @@ public:
       return false;
     }
     if (!sensors.hasFreshHealthySensors()) {
-      rejectReason = "SENSORS_UNHEALTHY_OR_STALE: Fresh healthy sensors required";
+      rejectReason = "SENSORS_UNHEALTHY_OR_STALE: Fresh healthy calibrated sensors required";
+      _motorShutdownReason = rejectReason;
+      return false;
+    }
+    if (sensors.getData().vibrationRms > _thresholds.maxVibrationRms) {
+      rejectReason = "STARTUP_BLOCKED_UNSAFE_VIBRATION: Physical vibration exceeds safe threshold";
       _motorShutdownReason = rejectReason;
       return false;
     }
@@ -657,7 +680,10 @@ public:
   const ProtectionThresholds& getThresholds() const { return _thresholds; }
 
   // Autonomous local protection + non-blocking 4-second demonstration timer
-  void evaluateProtection(const SensorTelemetry& s, uint8_t pulsesPerRev = DEFAULT_PULSES_PER_REV) {
+  void evaluateProtection(SensorManager& sensors) {
+    const SensorTelemetry& s = sensors.getData();
+    uint8_t pulsesPerRev = sensors.getPulsesPerRev();
+    bool mpuResetEvent = sensors.consumeMpuResetEvent();
     unsigned long now = millis();
     bool isRunning = (_systemState == SYS_NORMAL_RUNNING || _systemState == SYS_DEMO_ACTIVE);
 
@@ -680,9 +706,22 @@ public:
       return;
     }
 
+    // 1b. Unexpected MPU6500 reset or ACCEL_CONFIG 0x1C mismatch:
+    //     - If motor is running: immediately latch fault & shut down motor.
+    //     - If motor is stopped: keep startup inhibited while MPU6500 reinitializes & recalibrates.
+    if (mpuResetEvent || !s.mpuConfigValid) {
+      if (isRunning) {
+        latchFault("MPU6500_UNEXPECTED_RESET_CONFIG_CHANGE", true);
+        return;
+      }
+      _motorShutdownReason = s.mpuConfigMismatch
+        ? "MPU6500_CONFIG_MISMATCH_REINIT_INHIBITED"
+        : "MPU6500_RESET_REINIT_INHIBITED";
+    }
+
     // 2. Real hardware sensor faults ALWAYS take priority over any demo
     if (isRunning) {
-      if (s.mpu6500Status == SENSOR_DISCONNECTED || s.mpu6500Status == SENSOR_INIT_FAILED) {
+      if (s.mpu6500Status == SENSOR_DISCONNECTED || s.mpu6500Status == SENSOR_INIT_FAILED || !s.mpuConfigValid) {
         latchFault("GENUINE_SENSOR_FAILURE_MPU6500", true);
         return;
       }
@@ -710,18 +749,18 @@ public:
       return;
     }
 
-    // 4. Real physical excessive vibration check (active ONLY while motor is running,
-    //    after kickstart/button-release settle window and sustained >= VIBRATION_SUSTAIN_MS,
-    //    so touching the rig or pressing onboard BOOT while stopped cannot false-latch)
-    if (isRunning && (now - _motorStartMs) >= VIBRATION_START_SETTLE_MS &&
-        s.mpu6500Status == SENSOR_HEALTHY && s.vibrationRms > _thresholds.maxVibrationRms) {
-      if (_vibFaultStartMs == 0) _vibFaultStartMs = now;
-      if ((now - _vibFaultStartMs) >= VIBRATION_SUSTAIN_MS) {
+    // 4. Genuine operational vibration protection while motor is RUNNING:
+    //    - Extreme vibration (>= 1.5x limit) trips immediately at any time.
+    //    - Vibration > limit past the brief 350 ms kickstart settle trips immediately.
+    //    - While motor is STOPPED, vibration continues to be monitored & blocks unsafe startup
+    //      without falsely latching an operational mechanical fault on idle handling.
+    if (isRunning && s.mpu6500Status == SENSOR_HEALTHY && s.mpuConfigValid &&
+        s.vibrationRms > _thresholds.maxVibrationRms) {
+      bool severeShock = (s.vibrationRms >= (_thresholds.maxVibrationRms * 1.5f));
+      if (severeShock || (now - _motorStartMs) >= VIBRATION_START_SETTLE_MS) {
         latchFault("GENUINE_EXCESSIVE_VIBRATION", true);
         return;
       }
-    } else {
-      _vibFaultStartMs = 0;
     }
 
     // 5. Real physical stall check with speed-aware startup grace time
@@ -763,6 +802,7 @@ public:
   OperatingMode getOperatingMode() const { return _operatingMode; }
   SystemState getSystemState() const { return _systemState; }
   bool isStandaloneEnabled() const { return _standaloneEnabled; }
+  bool isMotorRunning() const { return (_systemState == SYS_NORMAL_RUNNING || _systemState == SYS_DEMO_ACTIVE); }
   bool isHardwareArmed() const { return _hardwareArmed; }
   bool isPwmInitialized() const { return _pwmInitialized; }
   bool isMotorStartRequested() const { return _motorStartRequested; }

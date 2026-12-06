@@ -64,13 +64,32 @@ public:
     Serial.print(",\"ds18b20_2_rom\":\""); Serial.print(d.rom2Hex); Serial.print("\"");
 
     Serial.print(",\"vibration_rms\":"); Serial.print(d.vibrationRms, 3);
+    Serial.print(",\"vibration_status\":\""); Serial.print(vibrationStatusStr(d.vibrationStatus)); Serial.print("\"");
     Serial.print(",\"acceleration_x\":"); Serial.print(d.accelX, 3);
     Serial.print(",\"acceleration_y\":"); Serial.print(d.accelY, 3);
     Serial.print(",\"acceleration_z\":"); Serial.print(d.accelZ, 3);
+    Serial.print(",\"accel_magnitude\":"); Serial.print(d.accelMagnitude, 3);
+    Serial.print(",\"raw_accel_x\":"); Serial.print(d.rawAccelX);
+    Serial.print(",\"raw_accel_y\":"); Serial.print(d.rawAccelY);
+    Serial.print(",\"raw_accel_z\":"); Serial.print(d.rawAccelZ);
     Serial.print(",\"mpu_who_am_i\":\"0x");
     if (d.mpuWhoAmI < 16) Serial.print("0");
     Serial.print(d.mpuWhoAmI, HEX);
     Serial.print("\"");
+    Serial.print(",\"mpu_accel_range_g\":"); Serial.print(d.mpuAccelRangeG);
+    Serial.print(",\"mpu_accel_config_reg\":\"0x");
+    if (d.mpuAccelConfigReg < 16) Serial.print("0");
+    Serial.print(d.mpuAccelConfigReg, HEX);
+    Serial.print("\"");
+    Serial.print(",\"mpu_pwr_mgmt_1_reg\":\"0x");
+    if (d.mpuPwrMgmt1Reg < 16) Serial.print("0");
+    Serial.print(d.mpuPwrMgmt1Reg, HEX);
+    Serial.print("\"");
+    Serial.print(",\"mpu_config_valid\":"); Serial.print(d.mpuConfigValid ? "true" : "false");
+    Serial.print(",\"mpu_reset_detected\":"); Serial.print(d.mpuResetDetected ? "true" : "false");
+    Serial.print(",\"mpu_reset_count\":"); Serial.print(d.mpuResetCount);
+    Serial.print(",\"mpu_cal_status\":\""); Serial.print(mpuCalStatusStr(d.mpuCalStatus)); Serial.print("\"");
+    Serial.print(",\"mpu_gravity_baseline\":"); Serial.print(d.gravityBaselineMag, 3);
 
     Serial.print(",\"pwm_duty\":"); Serial.print(motor.getAppliedPwmDutyPct());
     Serial.print(",\"calculated_pwm_duty\":"); Serial.print(motor.getPwmDutyPct());

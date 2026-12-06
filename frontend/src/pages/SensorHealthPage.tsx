@@ -81,6 +81,39 @@ export const SensorHealthPage: React.FC<{ liveState: LiveState | null }> = ({ li
                     </div>
                   </div>
 
+                  {(s.sensor_type === 'MPU6500' || s.sensor_type === 'MPU6050') && liveState?.telemetry && (
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px] bg-slate-50/80 dark:bg-zinc-900/70 p-2.5 border border-slate-200/60 dark:border-zinc-800 rounded-xl font-mono">
+                      <div>
+                        <div className="text-[10px] text-slate-400">Range / 0x1C</div>
+                        <div className="text-slate-800 dark:text-zinc-200 font-semibold">
+                          ±{liveState.telemetry.mpu_accel_range_g ?? 4}g · {liveState.telemetry.mpu_accel_config_reg || '0x08'}
+                        </div>
+                      </div>
+                      <div>
+                        <div className="text-[10px] text-slate-400">|Accel| / Base</div>
+                        <div className="text-slate-800 dark:text-zinc-200 font-semibold">
+                          {(liveState.telemetry.accel_magnitude ?? Math.hypot(
+                            liveState.telemetry.acceleration_x,
+                            liveState.telemetry.acceleration_y,
+                            liveState.telemetry.acceleration_z,
+                          )).toFixed(2)} / {(liveState.telemetry.mpu_gravity_baseline ?? 9.81).toFixed(2)}
+                        </div>
+                      </div>
+                      <div>
+                        <div className="text-[10px] text-slate-400">Cal / Vib State</div>
+                        <div className="text-slate-800 dark:text-zinc-200 font-semibold truncate">
+                          {liveState.telemetry.mpu_cal_status || 'CALIBRATED'} · {liveState.telemetry.vibration_status || 'IDLE'}
+                        </div>
+                      </div>
+                      <div>
+                        <div className="text-[10px] text-slate-400">Raw Counts (XYZ)</div>
+                        <div className="text-slate-800 dark:text-zinc-200 font-semibold truncate">
+                          {liveState.telemetry.raw_accel_x ?? 0},{liveState.telemetry.raw_accel_y ?? 0},{liveState.telemetry.raw_accel_z ?? 0}
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
                   <div className="text-xs text-slate-700 dark:text-zinc-300">
                     <span className="font-semibold text-slate-900 dark:text-white">Check Result: </span>
                     {s.diagnostic_evidence}

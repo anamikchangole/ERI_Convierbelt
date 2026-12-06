@@ -27,13 +27,66 @@ inline const char* sensorStatusStr(SensorStatus s) {
   }
 }
 
+enum MpuCalStatus {
+  MPU_CAL_UNCALIBRATED = 0,
+  MPU_CAL_CALIBRATING,
+  MPU_CAL_CALIBRATED,
+  MPU_CAL_UNSTABLE
+};
+
+inline const char* mpuCalStatusStr(MpuCalStatus c) {
+  switch (c) {
+    case MPU_CAL_UNCALIBRATED: return "UNCALIBRATED";
+    case MPU_CAL_CALIBRATING:  return "CALIBRATING";
+    case MPU_CAL_CALIBRATED:   return "CALIBRATED";
+    case MPU_CAL_UNSTABLE:     return "UNSTABLE";
+    default:                   return "UNKNOWN";
+  }
+}
+
+enum VibrationStatus {
+  VIB_CALIBRATING = 0,
+  VIB_NORMAL_IDLE,
+  VIB_IDLE_DISTURBANCE,
+  VIB_UNSAFE_IDLE,
+  VIB_OPERATIONAL_NORMAL,
+  VIB_OPERATIONAL_EXCESSIVE
+};
+
+inline const char* vibrationStatusStr(VibrationStatus v) {
+  switch (v) {
+    case VIB_CALIBRATING:           return "CALIBRATING";
+    case VIB_NORMAL_IDLE:           return "NORMAL_IDLE";
+    case VIB_IDLE_DISTURBANCE:      return "IDLE_DISTURBANCE";
+    case VIB_UNSAFE_IDLE:           return "UNSAFE_IDLE_VIBRATION";
+    case VIB_OPERATIONAL_NORMAL:    return "OPERATIONAL_NORMAL";
+    case VIB_OPERATIONAL_EXCESSIVE: return "OPERATIONAL_EXCESSIVE";
+    default:                        return "UNKNOWN";
+  }
+}
+
 struct SensorTelemetry {
   // MPU6500 / MPU6050 (Register-based I2C @ 0x68, WHO_AM_I 0x70 or 0x68)
+  int16_t rawAccelX = 0;
+  int16_t rawAccelY = 0;
+  int16_t rawAccelZ = 0;
   float accelX = 0.0f;
   float accelY = 0.0f;
   float accelZ = 9.81f;
+  float accelMagnitude = 9.81f;
+  float gravityBaselineMag = 9.81f;
   float vibrationRms = 0.0f;
   uint8_t mpuWhoAmI = 0;
+  uint8_t mpuAccelConfigReg = MPU_EXPECTED_ACCEL_CONFIG;
+  uint8_t mpuPwrMgmt1Reg = 0x01;
+  uint8_t mpuAccelRangeG = 4;
+  bool mpuConfigValid = false;
+  bool mpuResetDetected = false;
+  bool mpuResetEventPending = false;
+  bool mpuConfigMismatch = false;
+  uint32_t mpuResetCount = 0;
+  MpuCalStatus mpuCalStatus = MPU_CAL_UNCALIBRATED;
+  VibrationStatus vibrationStatus = VIB_CALIBRATING;
   SensorStatus mpu6500Status = SENSOR_INIT_FAILED;
 
   // Dual DS18B20 on shared GPIO4 OneWire bus (identified by unique 64-bit ROM)
@@ -94,13 +147,18 @@ public:
   }
 
   // Non-blocking periodic acquisition
-  void update(float commandedRpm, float minRpm = DEFAULT_MIN_MOTOR_RPM) {
+  void update(
+    float commandedRpm,
+    float minRpm = DEFAULT_MIN_MOTOR_RPM,
+    bool motorRunning = false,
+    float maxVibrationRms = DEFAULT_MAX_VIBRATION_RMS
+  ) {
     unsigned long now = millis();
 
-    // 1. Fast loop: MPU6500 50 Hz accelerometer + RMS vibration
+    // 1. Fast loop: MPU6500 50 Hz accelerometer + register verification + RMS vibration
     if (now - _lastFastSampleMs >= SENSOR_FAST_INTERVAL_MS) {
       _lastFastSampleMs = now;
-      sampleMPU6500(now);
+      sampleMPU6500(now, motorRunning, maxVibrationRms);
     }
 
     // 2. Async dual DS18B20 temperature loop
@@ -112,9 +170,18 @@ public:
 
   const SensorTelemetry& getData() const { return _data; }
 
+  bool consumeMpuResetEvent() {
+    bool pending = _data.mpuResetEventPending;
+    _data.mpuResetEventPending = false;
+    return pending;
+  }
+
   bool hasFreshHealthySensors(unsigned long maxAgeMs = SENSOR_FRESH_MAX_AGE_MS) const {
     unsigned long now = millis();
     bool mpuFresh = (_data.mpu6500Status == SENSOR_HEALTHY) &&
+                    _data.mpuConfigValid &&
+                    (_data.mpuCalStatus == MPU_CAL_CALIBRATED) &&
+                    !_data.mpuResetDetected &&
                     (_data.lastMpuReadMs > 0) &&
                     ((now - _data.lastMpuReadMs) <= maxAgeMs);
     bool tempFresh = (_data.temp1Status == SENSOR_HEALTHY) &&
@@ -147,11 +214,43 @@ private:
   uint8_t _ds1ErrorCount = 0;
   uint8_t _ds2ErrorCount = 0;
 
-  // Static gravity baseline (EMA low-pass filter per axis)
+  // Stationary calibration & gravity baseline stabilization
   bool _gravityInitialized = false;
   float _gravX = 0.0f;
   float _gravY = 0.0f;
   float _gravZ = 9.81f;
+  int _calCount = 0;
+  uint8_t _calUnstableCount = 0;
+  float _calSumX = 0.0f;
+  float _calSumY = 0.0f;
+  float _calSumZ = 0.0f;
+  float _prevCalX = 0.0f;
+  float _prevCalY = 0.0f;
+  float _prevCalZ = 0.0f;
+  int _idleStillTicks = 0;
+  float _prevIdleX = 0.0f;
+  float _prevIdleY = 0.0f;
+  float _prevIdleZ = 0.0f;
+
+  static float accelLsbPerG(uint8_t accelConfigReg) {
+    switch ((accelConfigReg >> 3) & 0x03) {
+      case 0:  return 16384.0f; // +-2g
+      case 1:  return 8192.0f;  // +-4g
+      case 2:  return 4096.0f;  // +-8g
+      case 3:  return 2048.0f;  // +-16g
+      default: return 8192.0f;
+    }
+  }
+
+  static uint8_t accelRangeGFromReg(uint8_t accelConfigReg) {
+    switch ((accelConfigReg >> 3) & 0x03) {
+      case 0:  return 2;
+      case 1:  return 4;
+      case 2:  return 8;
+      case 3:  return 16;
+      default: return 4;
+    }
+  }
 
   // Dynamic RMS sliding window (25 samples = 500 ms at 50 Hz)
   static const int VIB_WINDOW = 25;
@@ -205,43 +304,83 @@ private:
   }
 
   bool initMPU6500() {
+    _data.mpuConfigValid = false;
     if (!i2cDevicePresent(I2C_ADDR_MPU6500)) {
       _data.mpu6500Status = SENSOR_INIT_FAILED;
       _data.mpuWhoAmI = 0;
+      _data.mpuCalStatus = MPU_CAL_UNCALIBRATED;
       return false;
     }
     uint8_t who = 0;
     if (!readRegisters(I2C_ADDR_MPU6500, 0x75 /* WHO_AM_I */, 1, &who)) {
       _data.mpu6500Status = SENSOR_INIT_FAILED;
       _data.mpuWhoAmI = 0;
+      _data.mpuCalStatus = MPU_CAL_UNCALIBRATED;
       return false;
     }
     _data.mpuWhoAmI = who;
     if (who != MPU_WHO_AM_I_6500 && who != MPU_WHO_AM_I_6050 && who != MPU_WHO_AM_I_9250) {
       _data.mpu6500Status = SENSOR_INIT_FAILED;
+      _data.mpuCalStatus = MPU_CAL_UNCALIBRATED;
       return false;
     }
 
-    // Wake device & select PLL X-gyro clock (PWR_MGMT_1 = 0x01)
-    if (!writeRegister(I2C_ADDR_MPU6500, 0x6B, 0x01)) {
+    bool cfgOk = false;
+    uint8_t pwrRead = 0xFF;
+    uint8_t cfgRead = 0xFF;
+    for (int attempt = 0; attempt < 2 && !cfgOk; attempt++) {
+      // Wake device & select PLL X-gyro clock (PWR_MGMT_1 = 0x01)
+      if (!writeRegister(I2C_ADDR_MPU6500, 0x6B, 0x01)) {
+        continue;
+      }
+      delay(10);
+      // DLPF config: ~41 Hz bandwidth (CONFIG 0x1A = 0x03)
+      writeRegister(I2C_ADDR_MPU6500, 0x1A, 0x03);
+      // Accel range +-4g (ACCEL_CONFIG 0x1C = 0x08 -> 8192 LSB/g)
+      if (!writeRegister(I2C_ADDR_MPU6500, 0x1C, MPU_EXPECTED_ACCEL_CONFIG)) {
+        continue;
+      }
+      // MPU6500 accel DLPF ~44.8 Hz (ACCEL_CONFIG2 0x1D = 0x03)
+      writeRegister(I2C_ADDR_MPU6500, 0x1D, 0x03);
+      delay(5);
+
+      // Requirement 1: Read back and verify ACCEL_CONFIG (0x1C) and PWR_MGMT_1 (0x6B)
+      if (readRegisters(I2C_ADDR_MPU6500, 0x6B, 1, &pwrRead) &&
+          readRegisters(I2C_ADDR_MPU6500, 0x1C, 1, &cfgRead)) {
+        _data.mpuPwrMgmt1Reg = pwrRead;
+        _data.mpuAccelConfigReg = cfgRead;
+        _data.mpuAccelRangeG = accelRangeGFromReg(cfgRead);
+        if ((pwrRead & 0x40) == 0 && (cfgRead & 0x18) == MPU_EXPECTED_ACCEL_CONFIG) {
+          cfgOk = true;
+        }
+      }
+    }
+
+    if (!cfgOk) {
+      _data.mpuConfigValid = false;
+      _data.mpuConfigMismatch = true;
       _data.mpu6500Status = SENSOR_INIT_FAILED;
+      _data.mpuCalStatus = MPU_CAL_UNCALIBRATED;
       return false;
     }
-    delay(10);
-    // DLPF config: ~41 Hz bandwidth (CONFIG 0x1A = 0x03)
-    writeRegister(I2C_ADDR_MPU6500, 0x1A, 0x03);
-    // Accel range +-4g (ACCEL_CONFIG 0x1C = 0x08 -> 8192 LSB/g)
-    writeRegister(I2C_ADDR_MPU6500, 0x1C, 0x08);
-    // MPU6500 accel DLPF ~44.8 Hz (ACCEL_CONFIG2 0x1D = 0x03)
-    writeRegister(I2C_ADDR_MPU6500, 0x1D, 0x03);
 
+    _data.mpuConfigValid = true;
+    _data.mpuConfigMismatch = false;
     _data.mpu6500Status = SENSOR_HEALTHY;
     _mpuErrorCount = 0;
     _mpuCfgCheckTicks = 0;
     _gravityInitialized = false;
+    _calCount = 0;
+    _calUnstableCount = 0;
+    _calSumX = 0.0f;
+    _calSumY = 0.0f;
+    _calSumZ = 0.0f;
+    _idleStillTicks = 0;
     _vibIdx = 0;
     _vibCount = 0;
     _data.vibrationRms = 0.0f;
+    _data.mpuCalStatus = MPU_CAL_CALIBRATING;
+    _data.vibrationStatus = VIB_CALIBRATING;
     return true;
   }
 
@@ -344,11 +483,64 @@ private:
     _data.hallStatus = SENSOR_HEALTHY;
   }
 
-  void sampleMPU6500(unsigned long now) {
+  bool verifyMpuRegisters(bool& resetOrMismatch) {
+    resetOrMismatch = false;
+    uint8_t pwr = 0xFF;
+    uint8_t cfg = 0xFF;
+    if (!readRegisters(I2C_ADDR_MPU6500, 0x6B, 1, &pwr) ||
+        !readRegisters(I2C_ADDR_MPU6500, 0x1C, 1, &cfg)) {
+      _data.mpuConfigValid = false;
+      return false;
+    }
+    _data.mpuPwrMgmt1Reg = pwr;
+    _data.mpuAccelConfigReg = cfg;
+    _data.mpuAccelRangeG = accelRangeGFromReg(cfg);
+    if ((pwr & 0x40) != 0 || (cfg & 0x18) != MPU_EXPECTED_ACCEL_CONFIG) {
+      resetOrMismatch = true;
+      _data.mpuConfigValid = false;
+      _data.mpuConfigMismatch = ((cfg & 0x18) != MPU_EXPECTED_ACCEL_CONFIG);
+      return false;
+    }
+    _data.mpuConfigValid = true;
+    return true;
+  }
+
+  void handleUnexpectedMpuReset(bool wasMismatch) {
+    _data.mpuResetDetected = true;
+    _data.mpuResetEventPending = true;
+    _data.mpuConfigMismatch = wasMismatch;
+    _data.mpuResetCount++;
+    _data.mpuConfigValid = false;
+    _data.mpu6500Status = SENSOR_INIT_FAILED;
+    initMPU6500();
+  }
+
+  void updateVibrationStatus(bool motorRunning, float maxVibrationRms) {
+    if (_data.mpuCalStatus == MPU_CAL_CALIBRATING || _data.mpuCalStatus == MPU_CAL_UNCALIBRATED) {
+      _data.vibrationStatus = VIB_CALIBRATING;
+      return;
+    }
+    if (motorRunning) {
+      _data.vibrationStatus = (_data.vibrationRms > maxVibrationRms)
+        ? VIB_OPERATIONAL_EXCESSIVE
+        : VIB_OPERATIONAL_NORMAL;
+      return;
+    }
+    if (_data.vibrationRms > maxVibrationRms || _data.mpuCalStatus == MPU_CAL_UNSTABLE) {
+      _data.vibrationStatus = VIB_UNSAFE_IDLE;
+    } else if (_data.vibrationRms > IDLE_DISTURBANCE_VIB_RMS) {
+      _data.vibrationStatus = VIB_IDLE_DISTURBANCE;
+    } else {
+      _data.vibrationStatus = VIB_NORMAL_IDLE;
+    }
+  }
+
+  void sampleMPU6500(unsigned long now, bool motorRunning, float maxVibrationRms) {
     if (!i2cDevicePresent(I2C_ADDR_MPU6500)) {
       _mpuErrorCount++;
       if (_mpuErrorCount >= 5) {
         _data.mpu6500Status = SENSOR_DISCONNECTED;
+        _data.mpuConfigValid = false;
       }
       return;
     }
@@ -357,16 +549,20 @@ private:
       if (_data.mpu6500Status != SENSOR_HEALTHY) return;
     }
 
-    // Periodically confirm MPU6500 did not brown-out/reset back to +-2g (ACCEL_CONFIG 0x00) or SLEEP
+    // Periodically verify PWR_MGMT_1 (0x6B) and ACCEL_CONFIG (0x1C) range configuration
     _mpuCfgCheckTicks++;
     if (_mpuCfgCheckTicks >= 10) {
       _mpuCfgCheckTicks = 0;
-      uint8_t pwr = 0, cfg = 0;
-      if (!readRegisters(I2C_ADDR_MPU6500, 0x6B, 1, &pwr) ||
-          !readRegisters(I2C_ADDR_MPU6500, 0x1C, 1, &cfg) ||
-          (pwr & 0x40) != 0 ||
-          (cfg & 0x18) != 0x08) {
-        initMPU6500();
+      bool resetOrMismatch = false;
+      if (!verifyMpuRegisters(resetOrMismatch)) {
+        if (resetOrMismatch) {
+          handleUnexpectedMpuReset(_data.mpuConfigMismatch);
+          return;
+        }
+        _mpuErrorCount++;
+        if (_mpuErrorCount >= 3) {
+          _data.mpu6500Status = SENSOR_INVALID_DATA;
+        }
         return;
       }
     }
@@ -384,13 +580,14 @@ private:
     int16_t ry = (int16_t)((buf[2] << 8) | buf[3]);
     int16_t rz = (int16_t)((buf[4] << 8) | buf[5]);
 
-    const float scale = 9.80665f / 8192.0f; // +-4g
+    // Scale acceleration using the actual verified ACCEL_CONFIG register range
+    const float scale = 9.80665f / accelLsbPerG(_data.mpuAccelConfigReg);
     float ax = (float)rx * scale;
     float ay = (float)ry * scale;
     float az = (float)rz * scale;
 
     if (isnan(ax) || isnan(ay) || isnan(az) ||
-        (fabs(ax) < 0.0001f && fabs(ay) < 0.0001f && fabs(az) < 0.0001f)) {
+        (rx == 0 && ry == 0 && rz == 0)) {
       _mpuErrorCount++;
       if (_mpuErrorCount >= 5) {
         _data.mpu6500Status = SENSOR_INVALID_DATA;
@@ -398,24 +595,85 @@ private:
       return;
     }
 
+    float accelMag = sqrtf(ax * ax + ay * ay + az * az);
+
+    // If a sudden gravity magnitude shift occurs (e.g. 9.26 -> 18.58 m/s^2),
+    // immediately read back 0x6B & 0x1C before trusting the frame.
+    if (_gravityInitialized && fabsf(accelMag - _data.gravityBaselineMag) > 3.5f) {
+      bool resetOrMismatch = false;
+      if (!verifyMpuRegisters(resetOrMismatch) && resetOrMismatch) {
+        handleUnexpectedMpuReset(_data.mpuConfigMismatch);
+        return;
+      }
+    }
+
     _mpuErrorCount = 0;
+    _data.rawAccelX = rx;
+    _data.rawAccelY = ry;
+    _data.rawAccelZ = rz;
     _data.accelX = ax;
     _data.accelY = ay;
     _data.accelZ = az;
+    _data.accelMagnitude = accelMag;
     _data.mpu6500Status = SENSOR_HEALTHY;
     _data.lastMpuReadMs = now;
 
-    // Remove static gravity acceleration via slow EMA baseline (alpha = 0.05)
-    if (!_gravityInitialized) {
-      _gravX = ax;
-      _gravY = ay;
-      _gravZ = az;
-      _gravityInitialized = true;
-    } else {
-      const float alpha = 0.05f;
-      _gravX = (1.0f - alpha) * _gravX + alpha * ax;
-      _gravY = (1.0f - alpha) * _gravY + alpha * ay;
-      _gravZ = (1.0f - alpha) * _gravZ + alpha * az;
+    // Stationary accelerometer calibration & gravity baseline stabilization
+    if (_data.mpuCalStatus == MPU_CAL_CALIBRATING || _data.mpuCalStatus == MPU_CAL_UNSTABLE) {
+      bool magInGravityWindow = (accelMag >= MPU_CAL_MIN_GRAVITY_MS2 && accelMag <= MPU_CAL_MAX_GRAVITY_MS2);
+      float stepMag = 0.0f;
+      if (_calCount > 0) {
+        float sdx = ax - _prevCalX;
+        float sdy = ay - _prevCalY;
+        float sdz = az - _prevCalZ;
+        stepMag = sqrtf(sdx * sdx + sdy * sdy + sdz * sdz);
+      }
+      _prevCalX = ax;
+      _prevCalY = ay;
+      _prevCalZ = az;
+
+      if (!magInGravityWindow || (_calCount > 0 && stepMag > MPU_CAL_MAX_SAMPLE_STEP)) {
+        // Sensor disturbed or unplausible gravity during stationary calibration: keep monitoring live RMS
+        _calCount = 0;
+        _calSumX = 0.0f;
+        _calSumY = 0.0f;
+        _calSumZ = 0.0f;
+        if (_calUnstableCount < 255) _calUnstableCount++;
+        _data.mpuCalStatus = (_calUnstableCount >= 2) ? MPU_CAL_UNSTABLE : MPU_CAL_CALIBRATING;
+        _vibSqBuffer[_vibIdx] = max(stepMag * stepMag, (accelMag - 9.80665f) * (accelMag - 9.80665f));
+        _vibIdx = (_vibIdx + 1) % VIB_WINDOW;
+        if (_vibCount < VIB_WINDOW) _vibCount++;
+        float sumSq = 0.0f;
+        for (int i = 0; i < _vibCount; i++) sumSq += _vibSqBuffer[i];
+        _data.vibrationRms = sqrtf(sumSq / max(1, _vibCount));
+        updateVibrationStatus(motorRunning, maxVibrationRms);
+        return;
+      }
+
+      _calSumX += ax;
+      _calSumY += ay;
+      _calSumZ += az;
+      _calCount++;
+
+      if (_calCount >= MPU_CAL_SAMPLES) {
+        _gravX = _calSumX / (float)MPU_CAL_SAMPLES;
+        _gravY = _calSumY / (float)MPU_CAL_SAMPLES;
+        _gravZ = _calSumZ / (float)MPU_CAL_SAMPLES;
+        _data.gravityBaselineMag = sqrtf(_gravX * _gravX + _gravY * _gravY + _gravZ * _gravZ);
+        _gravityInitialized = true;
+        _data.mpuCalStatus = MPU_CAL_CALIBRATED;
+        _data.mpuResetDetected = false;
+        _data.mpuConfigMismatch = false;
+        _vibIdx = 0;
+        _vibCount = 0;
+        _data.vibrationRms = 0.0f;
+        _idleStillTicks = 0;
+        _prevIdleX = ax;
+        _prevIdleY = ay;
+        _prevIdleZ = az;
+      }
+      updateVibrationStatus(motorRunning, maxVibrationRms);
+      return;
     }
 
     float dx = ax - _gravX;
@@ -423,17 +681,48 @@ private:
     float dz = az - _gravZ;
     float dynMagSq = dx * dx + dy * dy + dz * dz;
 
-    // If a sudden large step occurred, immediately verify ACCEL_CONFIG didn't POR-reset to +-2g (16384 LSB/g)
-    if (dynMagSq > 4.0f) {
-      uint8_t pwr = 0, cfg = 0;
-      if (!readRegisters(I2C_ADDR_MPU6500, 0x6B, 1, &pwr) ||
-          !readRegisters(I2C_ADDR_MPU6500, 0x1C, 1, &cfg) ||
-          (pwr & 0x40) != 0 ||
-          (cfg & 0x18) != 0x08) {
-        initMPU6500();
-        return;
+    // Gravity baseline stabilization:
+    // Only adapt EMA smoothly when sensor is calm near calibrated gravity; freeze during vibration spikes.
+    if (dynMagSq < 0.20f && fabsf(accelMag - _data.gravityBaselineMag) < 0.8f) {
+      const float alpha = 0.02f;
+      _gravX = (1.0f - alpha) * _gravX + alpha * ax;
+      _gravY = (1.0f - alpha) * _gravY + alpha * ay;
+      _gravZ = (1.0f - alpha) * _gravZ + alpha * az;
+      _data.gravityBaselineMag = sqrtf(_gravX * _gravX + _gravY * _gravY + _gravZ * _gravZ);
+      _idleStillTicks = 0;
+    } else if (!motorRunning && accelMag >= MPU_CAL_MIN_GRAVITY_MS2 && accelMag <= MPU_CAL_MAX_GRAVITY_MS2) {
+      // If sensor was repositioned while motor OFF and has now been stationary for 500 ms,
+      // re-anchor gravity baseline instead of treating static tilt as continuous vibration.
+      float idDx = ax - _prevIdleX;
+      float idDy = ay - _prevIdleY;
+      float idDz = az - _prevIdleZ;
+      if ((idDx * idDx + idDy * idDy + idDz * idDz) < 0.04f) {
+        _idleStillTicks++;
+        if (_idleStillTicks >= MPU_CAL_SAMPLES) {
+          _gravX = ax;
+          _gravY = ay;
+          _gravZ = az;
+          _data.gravityBaselineMag = accelMag;
+          _idleStillTicks = 0;
+          _vibIdx = 0;
+          _vibCount = 0;
+          _data.vibrationRms = 0.0f;
+        }
+      } else {
+        _idleStillTicks = 0;
       }
+    } else {
+      _idleStillTicks = 0;
     }
+    _prevIdleX = ax;
+    _prevIdleY = ay;
+    _prevIdleZ = az;
+
+    // Recompute delta against stabilized baseline
+    dx = ax - _gravX;
+    dy = ay - _gravY;
+    dz = az - _gravZ;
+    dynMagSq = dx * dx + dy * dy + dz * dz;
 
     _vibSqBuffer[_vibIdx] = dynMagSq;
     _vibIdx = (_vibIdx + 1) % VIB_WINDOW;
@@ -444,6 +733,7 @@ private:
       sumSq += _vibSqBuffer[i];
     }
     _data.vibrationRms = sqrtf(sumSq / max(1, _vibCount));
+    updateVibrationStatus(motorRunning, maxVibrationRms);
   }
 
   void evaluateSingleDS18B20(

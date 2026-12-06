@@ -82,7 +82,14 @@ class SensorHealthMonitor:
         mpu_label = "MPU6500" if str(telemetry.get("mpu_who_am_i", "")).lower() == "0x70" else "MPU6050"
         mpu_diag = self._check_mpu6050(
             mpu_fw,
-            vib, ax, ay, az, motor_status, mpu_redundant, sensor_label=mpu_label
+            vib,
+            ax,
+            ay,
+            az,
+            motor_status,
+            mpu_redundant,
+            sensor_label=mpu_label,
+            extra=telemetry,
         )
         diagnostics.append(mpu_diag)
 
@@ -194,8 +201,10 @@ class SensorHealthMonitor:
         motor_status: str,
         has_redundant: bool,
         sensor_label: str = "MPU6050",
+        extra: Optional[Dict[str, Any]] = None,
     ) -> SensorDiagnostic:
         uid = f"{self.device_id}:{sensor_label}:0x68"
+        extra = extra or {}
         if fw_status in ("DISCONNECTED", "INIT_FAILED", "COMM_FAILURE"):
             return SensorDiagnostic(
                 sensor_uid=uid, sensor_type=sensor_label, parameter="Vibration / Acceleration",
@@ -204,6 +213,52 @@ class SensorHealthMonitor:
                 diagnostic_evidence=f"ESP32 firmware reported {sensor_label} failure ({fw_status}) at address 0x68",
                 conclusive_distinction=True,
                 distinction_note="I2C bus/WHO_AM_I failure conclusively confirms accelerometer fault.",
+            )
+
+        cfg_valid = extra.get("mpu_config_valid")
+        cfg_reg = extra.get("mpu_accel_config_reg")
+        range_g = extra.get("mpu_accel_range_g")
+        reset_det = extra.get("mpu_reset_detected")
+        cal_status = str(extra.get("mpu_cal_status") or "").upper()
+        vib_status = str(extra.get("vibration_status") or "").upper()
+
+        if cfg_valid is False:
+            return SensorDiagnostic(
+                sensor_uid=uid, sensor_type=sensor_label, parameter="Vibration / Acceleration",
+                status="FAULT", fault_subtype="ACCEL_CONFIG_MISMATCH",
+                current_value=None, last_valid_reading=self._last_valid["MPU6050"],
+                diagnostic_evidence=(
+                    f"{sensor_label} ACCEL_CONFIG 0x1C readback invalid ({cfg_reg or 'unknown'}, range=±{range_g or '?'}g)"
+                ),
+                conclusive_distinction=True,
+                distinction_note="Register 0x1C mismatch confirms unexpected sensor configuration shift; motor inhibited.",
+            )
+
+        if cfg_reg is not None:
+            try:
+                cfg_val = int(str(cfg_reg), 16)
+                if (cfg_val & 0x18) != 0x08:
+                    return SensorDiagnostic(
+                        sensor_uid=uid, sensor_type=sensor_label, parameter="Vibration / Acceleration",
+                        status="FAULT", fault_subtype="ACCEL_CONFIG_MISMATCH",
+                        current_value=None, last_valid_reading=self._last_valid["MPU6050"],
+                        diagnostic_evidence=(
+                            f"{sensor_label} ACCEL_CONFIG 0x1C is {cfg_reg} (expected 0x08 ±4g)"
+                        ),
+                        conclusive_distinction=True,
+                        distinction_note="Register 0x1C readback mismatch causes scaling error; reinitialization required.",
+                    )
+            except ValueError:
+                pass
+
+        if reset_det is True:
+            return SensorDiagnostic(
+                sensor_uid=uid, sensor_type=sensor_label, parameter="Vibration / Acceleration",
+                status="FAULT", fault_subtype="UNEXPECTED_SENSOR_RESET",
+                current_value=None, last_valid_reading=self._last_valid["MPU6050"],
+                diagnostic_evidence=f"Unexpected {sensor_label} power-on or register reset detected; reinitializing",
+                conclusive_distinction=True,
+                distinction_note="Motor startup/operation inhibited until register 0x1C and stationary gravity baseline stabilize.",
             )
 
         if not (self._is_finite(vib) and self._is_finite(ax) and self._is_finite(ay) and self._is_finite(az)):
@@ -225,6 +280,20 @@ class SensorHealthMonitor:
                 diagnostic_evidence="All 3 accelerometer axes read 0.000 m/s^2 (gravity vector missing)",
                 conclusive_distinction=True,
                 distinction_note="Absence of 9.81 m/s^2 gravity vector conclusively proves sensor freeze/sleep.",
+            )
+
+        accel_mag = extra.get("accel_magnitude")
+        mag_val = float(accel_mag) if self._is_finite(accel_mag) else (fx * fx + fy * fy + fz * fz) ** 0.5
+        if motor_status == "STOPPED" and v_rms <= 0.45 and (mag_val < 7.5 or mag_val > 12.2):
+            return SensorDiagnostic(
+                sensor_uid=uid, sensor_type=sensor_label, parameter="Vibration / Acceleration",
+                status="FAULT", fault_subtype="SCALE_OR_RANGE_MISMATCH",
+                current_value=mag_val, last_valid_reading=self._last_valid["MPU6050"],
+                diagnostic_evidence=(
+                    f"Stationary acceleration magnitude {mag_val:.2f} m/s^2 outside gravity window [7.5, 12.2]"
+                ),
+                conclusive_distinction=True,
+                distinction_note="Doubled or halved static gravity magnitude indicates accelerometer range/scaling mismatch.",
             )
 
         if v_rms < 0 or v_rms > 25.0:
@@ -250,7 +319,17 @@ class SensorHealthMonitor:
                     distinction_note="Zero MEMS dynamic variance during motor motion indicates stuck register.",
                 )
 
-        if motor_status == "STOPPED" and v_rms > 0.45:
+        if cal_status == "UNSTABLE" or (motor_status == "STOPPED" and vib_status == "UNSAFE_IDLE_VIBRATION"):
+            return SensorDiagnostic(
+                sensor_uid=uid, sensor_type=sensor_label, parameter="Vibration RMS",
+                status="SUSPECTED", fault_subtype="UNSAFE_IDLE_VIBRATION",
+                current_value=v_rms, last_valid_reading=self._last_valid["MPU6050"],
+                diagnostic_evidence=f"Unsafe vibration ({v_rms:.3f} m/s^2) or unstable calibration while motor stopped — startup blocked",
+                conclusive_distinction=True,
+                distinction_note="Distinguished from running mechanical fault; motor startup remains blocked until stationary and stable.",
+            )
+
+        if motor_status == "STOPPED" and v_rms > 0.45 and vib_status != "IDLE_DISTURBANCE":
             return SensorDiagnostic(
                 sensor_uid=uid, sensor_type=sensor_label, parameter="Vibration RMS",
                 status="SUSPECTED", fault_subtype="EXCESSIVE_NOISE_OR_DRIFT",
@@ -262,12 +341,16 @@ class SensorHealthMonitor:
 
         buf.append(v_rms)
         self._last_valid["MPU6050"] = v_rms
+        cal_note = f", cal={cal_status}" if cal_status else ""
+        reg_note = f", reg 0x1C={cfg_reg} (±{range_g}g)" if cfg_reg else ""
+        dist_suffix = " Idle handling disturbance within safe limit." if vib_status == "IDLE_DISTURBANCE" else "Normal operation."
         return SensorDiagnostic(
             sensor_uid=uid, sensor_type=sensor_label, parameter="Vibration / Acceleration",
             status="HEALTHY", fault_subtype=None, current_value=v_rms,
-            last_valid_reading=v_rms, diagnostic_evidence="Gravity vector present, dynamic RMS within valid envelope",
+            last_valid_reading=v_rms,
+            diagnostic_evidence=f"Gravity |g|={mag_val:.2f} m/s^2, RMS={v_rms:.3f} m/s^2{reg_note}{cal_note}",
             conclusive_distinction=True,
-            distinction_note="Normal operation.",
+            distinction_note=dist_suffix,
         )
 
     def _check_ds18b20_probe(

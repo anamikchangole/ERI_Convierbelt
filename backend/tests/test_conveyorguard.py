@@ -1634,7 +1634,21 @@ def test_output_diagnostic_and_hall_vs_stall_distinction():
 
 
 def test_serial_to_render_bridge_parsers_and_ingest():
-    from scripts.serial_to_render_bridge import AsciiTableParser, normalize_json_telemetry
+    from scripts.serial_to_render_bridge import AsciiTableParser, build_signed_esp32_command, normalize_json_telemetry
+
+    signed_line = build_signed_esp32_command(
+        cmd="START_MOTOR",
+        seq=3,
+        boot_epoch=9,
+        est_uptime_ms=15000,
+        device_id=settings.device_id,
+        auth_token="tok-123",
+        hmac_secret="sec-456",
+        params={"target_rpm": 120.0},
+    )
+    signed_obj = json.loads(signed_line)
+    assert signed_obj["cmd"] == "START_MOTOR"
+    assert len(signed_obj["hmac_signature"]) == 64
 
     parser = AsciiTableParser(device_id=settings.device_id)
     table_lines = [

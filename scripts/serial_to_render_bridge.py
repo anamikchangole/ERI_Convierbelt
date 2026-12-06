@@ -3,7 +3,8 @@
 
 Allows the deployed Vercel dashboard (https://ericonvierbelt-frontend.vercel.app/)
 and Render backend (https://eri-convierbelt.onrender.com/api) to receive live
-readings from an ESP32 plugged into a local MacBook/PC USB port.
+readings from an ESP32 plugged into a local MacBook/PC USB port, while keeping
+ESP32 HMAC-signed HEARTBEAT fresh and supporting explicit operator terminal commands.
 
 Supports BOTH:
   1. Newline-delimited JSON packets from firmware/ConveyorGuard/ConveyorGuard.ino
@@ -14,15 +15,20 @@ from __future__ import annotations
 
 import argparse
 import glob
+import hashlib
+import hmac
 import json
 import os
 import re
+import select
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
+import uuid
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 
 import serial
 import serial.tools.list_ports
@@ -52,6 +58,23 @@ def load_dotenv_defaults() -> Dict[str, str]:
             k, v = line.split("=", 1)
             env_vals.setdefault(k.strip(), v.strip().strip('"').strip("'"))
     return env_vals
+
+
+def load_esp32_secrets(env_defaults: Dict[str, str]) -> Tuple[str, str]:
+    """Read DEFAULT_AUTH_TOKEN & DEFAULT_HMAC_SECRET matching the ESP32 firmware binary."""
+    root = Path(__file__).resolve().parent.parent
+    sec_file = root / "firmware" / "ConveyorGuard" / "secrets.h"
+    auth_token = env_defaults.get("OPERATOR_SESSION_TOKEN", "")
+    hmac_secret = env_defaults.get("COMMAND_HMAC_SECRET", "")
+    if sec_file.is_file():
+        txt = sec_file.read_text(encoding="utf-8", errors="ignore")
+        m_tok = re.search(r'DEFAULT_AUTH_TOKEN\s+"([^"]+)"', txt)
+        m_hmac = re.search(r'DEFAULT_HMAC_SECRET\s+"([^"]+)"', txt)
+        if m_tok:
+            auth_token = m_tok.group(1)
+        if m_hmac:
+            hmac_secret = m_hmac.group(1)
+    return auth_token, hmac_secret
 
 
 def discover_esp32_port(requested: str = "AUTO") -> Optional[str]:
@@ -106,6 +129,50 @@ def login_api(api_base: str, username: str, password: str) -> Optional[str]:
     except Exception as exc:
         print(f"[BRIDGE] Login skipped/failed ({exc}); continuing with public/tokenless attempt...")
         return None
+
+
+def build_signed_esp32_command(
+    cmd: str,
+    seq: int,
+    boot_epoch: int,
+    est_uptime_ms: int,
+    device_id: str,
+    auth_token: str,
+    hmac_secret: str,
+    params: Optional[Dict[str, Any]] = None,
+    ttl_ms: int = 10000,
+) -> str:
+    """Build newline-terminated signed JSON command matching firmware/ConveyorGuard/comms_protocol.h."""
+    cmd_id = f"BRG-{uuid.uuid4().hex[:8].upper()}"
+    esp_deadline_ms = max(1, est_uptime_ms + ttl_ms)
+    params = params or {}
+    canon_parts = []
+    for k in sorted(params.keys()):
+        v = params[k]
+        if v is None:
+            continue
+        if isinstance(v, bool):
+            s = "true" if v else "false"
+        else:
+            s = str(v)
+        canon_parts.append(f"{k}={s}")
+    params_canonical = "&".join(canon_parts)
+    msg = f"{cmd_id}:{cmd}:{seq}:{device_id}:{ttl_ms}:{boot_epoch}:{esp_deadline_ms}:{params_canonical}".encode("utf-8")
+    sig = hmac.new(hmac_secret.encode("utf-8"), msg, hashlib.sha256).hexdigest()
+
+    payload: Dict[str, Any] = {
+        "cmd_id": cmd_id,
+        "device_id": device_id,
+        "seq": seq,
+        "cmd": cmd,
+        "ttl_ms": ttl_ms,
+        "boot_epoch": boot_epoch,
+        "esp_deadline_ms": esp_deadline_ms,
+        "auth_token": auth_token,
+        "hmac_signature": sig,
+    }
+    payload.update({k: v for k, v in params.items() if v is not None})
+    return json.dumps(payload, separators=(",", ":")) + "\n"
 
 
 def _safe_float(val: str) -> Optional[float]:
@@ -228,6 +295,8 @@ def run_bridge(
     username: str,
     password: str,
     device_id: str,
+    auth_token: str,
+    hmac_secret: str,
     min_post_interval_sec: float = 0.5,
 ) -> None:
     resolved_port = discover_esp32_port(port)
@@ -244,10 +313,89 @@ def run_bridge(
         print(f"[BRIDGE] Authenticated as '{username}' on {api_base}")
     stop_cloud_simulation(api_base, jwt_token)
 
-    ser = serial.Serial(resolved_port, baudrate=baud, timeout=1.0)
+    ser = serial.Serial(resolved_port, baudrate=baud, timeout=0.5)
+    write_lock = threading.Lock()
+    state_lock = threading.Lock()
+    esp_state = {"boot_epoch": 0, "last_uptime_ms": 0, "sync_mono": 0.0, "cmd_seq": 0}
+    running = True
+
+    def send_esp_cmd(cmd: str, params: Optional[Dict[str, Any]] = None) -> bool:
+        with state_lock:
+            epoch = esp_state["boot_epoch"]
+            base_up = esp_state["last_uptime_ms"]
+            sync_m = esp_state["sync_mono"]
+            if epoch <= 0 or base_up <= 0:
+                return False
+            esp_state["cmd_seq"] += 1
+            seq = esp_state["cmd_seq"]
+            est_up = base_up + int(max(0.0, time.monotonic() - sync_m) * 1000.0)
+        line_out = build_signed_esp32_command(
+            cmd=cmd,
+            seq=seq,
+            boot_epoch=epoch,
+            est_uptime_ms=est_up,
+            device_id=device_id,
+            auth_token=auth_token,
+            hmac_secret=hmac_secret,
+            params=params,
+        )
+        with write_lock:
+            ser.write(line_out.encode("utf-8"))
+            ser.flush()
+        return True
+
+    def heartbeat_worker() -> None:
+        while running:
+            time.sleep(1.5)
+            if not running:
+                break
+            try:
+                send_esp_cmd("HEARTBEAT")
+            except Exception:
+                pass
+
+    def console_worker() -> None:
+        print("[BRIDGE] Commands: 'start [rpm]' | 'stop' | 'reset' | 'speed <rpm>' | 'diag digital' | 'diag pwm'")
+        while running:
+            try:
+                ready, _, _ = select.select([sys.stdin], [], [], 0.5)
+                if not ready:
+                    continue
+                line_in = sys.stdin.readline()
+                if not line_in:
+                    break
+                parts = line_in.strip().lower().split()
+                if not parts:
+                    continue
+                verb = parts[0]
+                if verb in ("s", "start"):
+                    rpm = float(parts[1]) if len(parts) > 1 else 120.0
+                    ok = send_esp_cmd("START_MOTOR", {"target_rpm": rpm})
+                    print(f"[CMD] Sent START_MOTOR target_rpm={rpm}" if ok else "[CMD] Waiting for ESP32 sync...")
+                elif verb in ("x", "stop"):
+                    ok = send_esp_cmd("STOP_MOTOR")
+                    print("[CMD] Sent STOP_MOTOR" if ok else "[CMD] Waiting for ESP32 sync...")
+                elif verb in ("r", "reset"):
+                    ok = send_esp_cmd("RESET_FAULT")
+                    print("[CMD] Sent RESET_FAULT" if ok else "[CMD] Waiting for ESP32 sync...")
+                elif verb == "speed" and len(parts) > 1:
+                    rpm = float(parts[1])
+                    ok = send_esp_cmd("SET_SPEED", {"target_rpm": rpm})
+                    print(f"[CMD] Sent SET_SPEED target_rpm={rpm}" if ok else "[CMD] Waiting for ESP32 sync...")
+                elif verb == "diag":
+                    mode = "PWM" if (len(parts) > 1 and parts[1] == "pwm") else "DIGITAL_FULL"
+                    ok = send_esp_cmd("START_OUTPUT_DIAGNOSTIC", {"mode": mode, "duration_ms": 2500})
+                    print(f"[CMD] Sent START_OUTPUT_DIAGNOSTIC mode={mode}" if ok else "[CMD] Waiting for ESP32 sync...")
+            except Exception as exc:
+                print(f"[CMD] Error: {exc}")
+
+    threading.Thread(target=heartbeat_worker, daemon=True).start()
+    threading.Thread(target=console_worker, daemon=True).start()
+
     table_parser = AsciiTableParser(device_id=device_id)
     last_post_ts = 0.0
     posted = 0
+    offline_endpoint_missing_logged = False
 
     try:
         while True:
@@ -264,10 +412,38 @@ def run_bridge(
                 except json.JSONDecodeError:
                     continue
                 pkt_type = pkt.get("type", "telemetry")
+                if pkt_type in ("boot", "telemetry"):
+                    with state_lock:
+                        if pkt.get("boot_epoch"):
+                            esp_state["boot_epoch"] = int(pkt["boot_epoch"])
+                        if pkt.get("last_cmd_seq") is not None:
+                            esp_state["cmd_seq"] = max(esp_state["cmd_seq"], int(pkt["last_cmd_seq"]))
+                        if pkt.get("uptime_ms"):
+                            esp_state["last_uptime_ms"] = int(pkt["uptime_ms"])
+                            esp_state["sync_mono"] = time.monotonic()
+                if pkt_type == "ack":
+                    print(f"[ESP32 ACK] {pkt.get('status')} | {pkt.get('detail')} (state={pkt.get('system_state')})")
+                    continue
+                if pkt_type in ("startup_diagnostic", "diagnostic_report"):
+                    print(f"[ESP32 DIAG] {line}")
+                    continue
                 if pkt_type == "offline_incident":
                     try:
                         res = http_json(f"{api_base.rstrip('/')}/incidents/sync-offline", pkt, token=jwt_token)
                         print(f"[BRIDGE] Synced offline incident -> {res.get('status')} ({res.get('incident_id')})")
+                        off_id = pkt.get("offline_incident_id")
+                        if off_id and res.get("status") in ("synced", "duplicate_acknowledged"):
+                            send_esp_cmd("ACK_OFFLINE_INCIDENT", {"offline_incident_id": off_id})
+                    except urllib.error.HTTPError as exc:
+                        if exc.code in (404, 405):
+                            if not offline_endpoint_missing_logged:
+                                offline_endpoint_missing_logged = True
+                                print(
+                                    f"[BRIDGE] Note: Cloud API returned HTTP {exc.code} on /incidents/sync-offline "
+                                    "(Render needs branch deployment for offline sync; live telemetry continues normally)."
+                                )
+                        else:
+                            print(f"[BRIDGE] Offline incident sync HTTP {exc.code}")
                     except Exception as exc:
                         print(f"[BRIDGE] Offline incident sync error: {exc}")
                     continue
@@ -292,8 +468,9 @@ def run_bridge(
                 print(
                     f"[BRIDGE] #{posted} -> DB OK | State={res.get('operational_state')} "
                     f"Motor={ingest_payload.get('motor_status')} RPM={ingest_payload.get('actual_rpm')} "
+                    f"PWM={ingest_payload.get('applied_pwm_duty', ingest_payload.get('pwm_duty'))}% "
                     f"T1={ingest_payload.get('temperature_1')}C T2={ingest_payload.get('temperature_2')}C "
-                    f"Vib={ingest_payload.get('vibration_rms')}"
+                    f"Vib={ingest_payload.get('vibration_rms')} Reason={ingest_payload.get('fault_reason', 'NONE')}"
                 )
             except urllib.error.HTTPError as exc:
                 body = exc.read().decode("utf-8", errors="ignore")
@@ -303,11 +480,13 @@ def run_bridge(
             except Exception as exc:
                 print(f"[BRIDGE] Ingest error: {exc}")
     finally:
+        running = False
         ser.close()
 
 
 def main() -> None:
     env_defaults = load_dotenv_defaults()
+    auth_token, hmac_secret = load_esp32_secrets(env_defaults)
     ap = argparse.ArgumentParser(description="Forward ESP32 USB serial telemetry to Render/MongoDB Atlas.")
     ap.add_argument("--api-base", default=os.getenv("CONVEYOR_API_BASE", DEFAULT_API_BASE))
     ap.add_argument("--port", default=os.getenv("SERIAL_PORT", "AUTO"))
@@ -326,6 +505,8 @@ def main() -> None:
             username=args.username,
             password=args.password,
             device_id=args.device_id,
+            auth_token=auth_token,
+            hmac_secret=hmac_secret,
             min_post_interval_sec=args.min_interval,
         )
     except KeyboardInterrupt:

@@ -83,6 +83,8 @@ public:
 
   bool isEnabled() const { return _enabled; }
   bool isConnected() const { return _wifiConnected; }
+  int getWifiStatusCode() const { return _wifiStatusCode; }
+  bool isAuthOk() const { return _authOk; }
   int getLastHttpCode() const { return _lastHttpCode; }
   uint32_t getPostCount() const { return _postCount; }
 
@@ -99,9 +101,12 @@ private:
 
   bool _enabled = false;
   volatile bool _wifiConnected = false;
+  volatile int _wifiStatusCode = 0;
+  volatile bool _authOk = false;
   volatile int _lastHttpCode = 0;
   volatile uint32_t _postCount = 0;
   bool _simStoppedOnce = false;
+  unsigned long _lastWifiBeginMs = 0;
 
   bool _hasPendingTelemetry = false;
   String _pendingTelemetryJson;
@@ -272,7 +277,9 @@ private:
   }
 
   bool ensureWifiConnected() {
-    if (WiFi.status() == WL_CONNECTED) {
+    wl_status_t st = WiFi.status();
+    _wifiStatusCode = (int)st;
+    if (st == WL_CONNECTED) {
       if (!_wifiConnected) {
         _wifiConnected = true;
         Serial.printf("{\"type\":\"wifi_status\",\"connected\":true,\"ip\":\"%s\",\"rssi\":%d}\n",
@@ -282,20 +289,31 @@ private:
     }
 
     _wifiConnected = false;
-    WiFi.mode(WIFI_STA);
-    WiFi.setAutoReconnect(true);
-    WiFi.begin(_ssid.c_str(), _password.c_str());
+    unsigned long now = millis();
+    if (_lastWifiBeginMs == 0 || (now - _lastWifiBeginMs) >= 20000UL) {
+      WiFi.mode(WIFI_STA);
+      WiFi.setSleep(false);
+      WiFi.setAutoReconnect(true);
+      if (_lastWifiBeginMs > 0) {
+        WiFi.disconnect(false);
+        vTaskDelay(pdMS_TO_TICKS(100));
+      }
+      WiFi.begin(_ssid.c_str(), _password.c_str());
+      _lastWifiBeginMs = now;
+      Serial.printf("{\"type\":\"wifi_status\",\"connected\":false,\"status_code\":%d,\"detail\":\"Connecting to 2.4GHz WiFi\"}\n",
+                    (int)st);
+    }
 
-    unsigned long startMs = millis();
-    while (WiFi.status() != WL_CONNECTED && (millis() - startMs) < 12000UL) {
+    unsigned long waitStart = millis();
+    while (WiFi.status() != WL_CONNECTED && (millis() - waitStart) < 5000UL) {
       vTaskDelay(pdMS_TO_TICKS(250));
     }
-    _wifiConnected = (WiFi.status() == WL_CONNECTED);
+    st = WiFi.status();
+    _wifiStatusCode = (int)st;
+    _wifiConnected = (st == WL_CONNECTED);
     if (_wifiConnected) {
       Serial.printf("{\"type\":\"wifi_status\",\"connected\":true,\"ip\":\"%s\",\"rssi\":%d}\n",
                     WiFi.localIP().toString().c_str(), WiFi.RSSI());
-    } else {
-      Serial.println("{\"type\":\"wifi_status\",\"connected\":false,\"detail\":\"WiFi connect timeout; retrying\"}");
     }
     return _wifiConnected;
   }
@@ -303,8 +321,9 @@ private:
   int postJson(const String& path, const String& body, bool useAuth, String* outResp = nullptr) {
     WiFiClientSecure client;
     client.setInsecure();  // Embedded IoT TLS to Render endpoint
+    client.setHandshakeTimeout(15);
     HTTPClient http;
-    http.setTimeout(8000);
+    http.setTimeout(15000);
     String url = _apiBase + path;
     if (!http.begin(client, url)) {
       return -1;
@@ -323,6 +342,7 @@ private:
 
   void ensureAuthenticated() {
     if (_jwtToken.length() > 0 || _apiPass.length() == 0) {
+      _authOk = (_jwtToken.length() > 0);
       return;
     }
     String loginBody = "{\"username\":\"" + _apiUser + "\",\"password\":\"" + _apiPass + "\"}";
@@ -332,11 +352,14 @@ private:
       String tok = extractJsonField(resp, "token");
       if (tok.length() > 0) {
         _jwtToken = tok;
+        _authOk = true;
         Serial.println("{\"type\":\"wifi_status\",\"auth\":\"OK\"}");
+        return;
       }
-    } else {
-      Serial.printf("{\"type\":\"wifi_status\",\"auth\":\"HTTP_%d\"}\n", code);
     }
+    _authOk = false;
+    _lastHttpCode = code;
+    Serial.printf("{\"type\":\"wifi_status\",\"auth\":\"HTTP_%d\"}\n", code);
   }
 
   void runTask() {

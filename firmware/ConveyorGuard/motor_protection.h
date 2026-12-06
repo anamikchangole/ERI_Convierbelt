@@ -831,6 +831,10 @@ public:
       }
     } else if (s.mpuConfigValid && s.mpuCalStatus == MPU_CAL_CALIBRATED && !s.mpuResetDetected) {
       _stoppedConfigFaultLogged = false;
+      if (_motorShutdownReason == "MPU6500_RESET_REINIT_INHIBITED" ||
+          _motorShutdownReason == "MPU6500_CONFIG_MISMATCH_REINIT_INHIBITED") {
+        _motorShutdownReason = "READY_SENSORS_CALIBRATED";
+      }
     }
 
     // Track genuine sensor hardware failures even while motor is STOPPED (edge-triggered after warmup)

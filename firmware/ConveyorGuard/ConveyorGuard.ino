@@ -121,7 +121,17 @@ void loop() {
   unsigned long now = millis();
   if (now - lastTelemetryMs >= TELEMETRY_INTERVAL_MS) {
     lastTelemetryMs = now;
-    commsProtocol.sendTelemetry(sensorManager, motorController, &incidentRecorder);
+    commsProtocol.sendTelemetry(
+      sensorManager,
+      motorController,
+      &incidentRecorder,
+      wifiTelemetry.isEnabled(),
+      wifiTelemetry.isConnected(),
+      wifiTelemetry.getWifiStatusCode(),
+      wifiTelemetry.isAuthOk(),
+      wifiTelemetry.getLastHttpCode(),
+      wifiTelemetry.getPostCount()
+    );
   }
   wifiTelemetry.maybeQueueTelemetry(sensorManager, motorController, commsProtocol.getBootEpoch());
   commsProtocol.maybeSyncOfflineIncident(incidentRecorder);

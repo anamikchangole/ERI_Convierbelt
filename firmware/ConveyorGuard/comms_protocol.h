@@ -41,7 +41,13 @@ public:
 
   void sendTelemetry(const SensorManager &sensors,
                      const MotorProtectionController &motor,
-                     const OfflineIncidentRecorder *recorder = nullptr) {
+                     const OfflineIncidentRecorder *recorder = nullptr,
+                     bool wifiEnabled = false,
+                     bool wifiConnected = false,
+                     int wifiStatusCode = 0,
+                     bool wifiAuthOk = false,
+                     int wifiHttpCode = 0,
+                     uint32_t wifiPosts = 0) {
     const SensorTelemetry &d = sensors.getData();
     const IndicatorStates &ind = motor.getIndicators();
     SystemState sysState = motor.getSystemState();
@@ -290,6 +296,18 @@ public:
       Serial.print(",\"offline_storage_ready\":");
       Serial.print(recorder->isStorageReady() ? "true" : "false");
     }
+    Serial.print(",\"wifi_enabled\":");
+    Serial.print(wifiEnabled ? "true" : "false");
+    Serial.print(",\"wifi_connected\":");
+    Serial.print(wifiConnected ? "true" : "false");
+    Serial.print(",\"wifi_status_code\":");
+    Serial.print(wifiStatusCode);
+    Serial.print(",\"wifi_auth_ok\":");
+    Serial.print(wifiAuthOk ? "true" : "false");
+    Serial.print(",\"wifi_http_code\":");
+    Serial.print(wifiHttpCode);
+    Serial.print(",\"wifi_posts\":");
+    Serial.print(wifiPosts);
     Serial.println("}");
   }
 

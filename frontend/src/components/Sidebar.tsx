@@ -3,6 +3,7 @@ import {
   Activity,
   AlertTriangle,
   Brain,
+  Clock,
   ChevronRight,
   Cpu,
   FileText,
@@ -11,7 +12,6 @@ import {
   History,
   Settings,
   ShieldAlert,
-  Sliders,
 } from 'lucide-react';
 import { usePreferences } from '../hooks/usePreferences';
 import { NavTab } from '../types/conveyor';
@@ -26,7 +26,7 @@ interface SidebarProps {
 const NAV_ITEMS: { id: NavTab; labelKey: string; icon: React.ComponentType<{ className?: string }> }[] = [
   { id: 'overview', labelKey: 'overview', icon: Gauge },
   { id: 'live', labelKey: 'liveTelemetry', icon: Activity },
-  { id: 'control', labelKey: 'conveyorControl', icon: Sliders },
+  { id: 'sensorLog', labelKey: 'sensorLog', icon: Clock },
   { id: 'sensors', labelKey: 'sensorHealth', icon: Cpu },
   { id: 'mechanical', labelKey: 'mechanical', icon: AlertTriangle },
   { id: 'cybersecurity', labelKey: 'cybersecurity', icon: ShieldAlert },

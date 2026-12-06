@@ -1,7 +1,7 @@
 export type NavTab =
   | 'overview'
   | 'live'
-  | 'control'
+  | 'sensorLog'
   | 'sensors'
   | 'mechanical'
   | 'cybersecurity'

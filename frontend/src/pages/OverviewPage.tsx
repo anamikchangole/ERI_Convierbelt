@@ -11,7 +11,7 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { ArrowUpRight, CheckCircle2, Cpu, FlaskConical, RotateCcw, Usb } from 'lucide-react';
+import { ArrowUpRight, CheckCircle2, Clock, Cpu, FlaskConical, RotateCcw } from 'lucide-react';
 import { ConveyorBeltSVG } from '../components/ConveyorBeltSVG';
 import { SectionGuide } from '../components/SectionGuide';
 import { usePreferences } from '../hooks/usePreferences';
@@ -96,8 +96,8 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
           >
             <RotateCcw className="w-3.5 h-3.5" /> Reset to Zero
           </button>
-          <button onClick={() => onNavigate('control')} className="scada-btn-secondary">
-            <Usb className="w-3.5 h-3.5" /> {tr('hardwareLink')}
+          <button onClick={() => onNavigate('sensorLog')} className="scada-btn-secondary">
+            <Clock className="w-3.5 h-3.5" /> {tr('sensorLog')}
           </button>
           <button onClick={() => onNavigate('simulator')} className="scada-btn-primary">
             <FlaskConical className="w-3.5 h-3.5" /> {tr('scenarioSimulator')}

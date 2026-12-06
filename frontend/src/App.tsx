@@ -4,7 +4,7 @@ import { Sidebar } from './components/Sidebar';
 import { TopStatusBar } from './components/TopStatusBar';
 import { useLiveStream } from './hooks/useLiveStream';
 import { usePreferences } from './hooks/usePreferences';
-import { ConveyorControlPage } from './pages/ConveyorControlPage';
+import { SensorReadingsLogPage } from './pages/SensorReadingsLogPage';
 import { CybersecurityPage } from './pages/CybersecurityPage';
 import { IncidentHistoryPage } from './pages/IncidentHistoryPage';
 import { LoginPage } from './pages/LoginPage';
@@ -223,9 +223,7 @@ function AuthenticatedDashboard({
             />
           )}
           {activeTab === 'live' && <LiveMonitoringPage liveHistory={history} />}
-          {activeTab === 'control' && (
-            <ConveyorControlPage liveState={liveState} simActive={simActive} onRefresh={refreshState} />
-          )}
+          {activeTab === 'sensorLog' && <SensorReadingsLogPage liveState={liveState} />}
           {activeTab === 'sensors' && <SensorHealthPage liveState={liveState} />}
           {activeTab === 'mechanical' && <MechanicalDiagnosticsPage liveState={liveState} />}
           {activeTab === 'cybersecurity' && <CybersecurityPage liveState={liveState} />}

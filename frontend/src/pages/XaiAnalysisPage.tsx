@@ -55,7 +55,6 @@ export const XaiAnalysisPage: React.FC<XaiAnalysisPageProps> = ({
   };
 
   const syn = mlMetadata?.synthetic_validation;
-  const hwVal = mlMetadata?.hardware_validation;
 
   return (
     <div className="space-y-5">
@@ -221,7 +220,7 @@ export const XaiAnalysisPage: React.FC<XaiAnalysisPageProps> = ({
           </button>
         </div>
 
-        <div className="grid grid-cols-2 sm:grid-cols-5 gap-3 text-xs">
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
           <div className="bento-hero-card p-4">
             <div className="text-indigo-100">Overall Accuracy</div>
             <div className="text-xl font-bold mt-1 tabular-nums">
@@ -244,14 +243,6 @@ export const XaiAnalysisPage: React.FC<XaiAnalysisPageProps> = ({
             <div className="text-slate-500 dark:text-slate-400">Balance Score (F1)</div>
             <div className="text-xl text-[#18181B] dark:text-white font-bold mt-1 tabular-nums">
               {syn ? `${(syn.f1_weighted * 100).toFixed(2)}%` : '-'}
-            </div>
-          </div>
-          <div className="bg-[#F8F9FD] dark:bg-zinc-900 border border-slate-200/70 dark:border-zinc-800 p-4 rounded-[18px]">
-            <div className="text-slate-500 dark:text-slate-400">Real Hardware Tests</div>
-            <div className="font-mono text-xs font-semibold text-amber-700 dark:text-amber-300 mt-2">
-              {hwVal?.available
-                ? `${(hwVal.accuracy * 100).toFixed(1)}% (${hwVal.sample_count})`
-                : '0 real runs yet'}
             </div>
           </div>
         </div>

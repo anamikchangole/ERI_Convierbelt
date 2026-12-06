@@ -48,7 +48,9 @@ public:
                      int wifiReason = 0,
                      bool wifiAuthOk = false,
                      int wifiHttpCode = 0,
-                     uint32_t wifiPosts = 0) {
+                     uint32_t wifiPosts = 0,
+                     const char *wifiStage = "DISABLED",
+                     const char *wifiIp = "") {
     const SensorTelemetry &d = sensors.getData();
     const IndicatorStates &ind = motor.getIndicators();
     SystemState sysState = motor.getSystemState();
@@ -311,7 +313,11 @@ public:
     Serial.print(wifiHttpCode);
     Serial.print(",\"wifi_posts\":");
     Serial.print(wifiPosts);
-    Serial.println("}");
+    Serial.print(",\"wifi_stage\":\"");
+    Serial.print(wifiStage != nullptr ? wifiStage : "UNKNOWN");
+    Serial.print("\",\"wifi_ip\":\"");
+    Serial.print(wifiIp != nullptr ? wifiIp : "");
+    Serial.println("\"}");
   }
 
   void maybeSyncOfflineIncident(OfflineIncidentRecorder &recorder) {

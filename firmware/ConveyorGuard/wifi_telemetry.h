@@ -39,9 +39,12 @@ public:
 
     _enabled = (_ssid.length() > 0 && _ssid != "YOUR_WIFI_NAME" && _apiBase.length() > 0);
     if (!_enabled) {
+      _stageStr = "DISABLED";
       Serial.println("{\"type\":\"wifi_status\",\"enabled\":false,\"detail\":\"Set CONVEYORGUARD_WIFI_SSID & CONVEYORGUARD_WIFI_PASSWORD in secrets.h to enable direct 10s Wi-Fi cloud ingest\"}");
       return;
     }
+
+    _stageStr = "INIT";
 
     s_instance = this;
     WiFi.mode(WIFI_STA);
@@ -101,6 +104,32 @@ public:
     }
   }
 
+  // Called from Core 1 loop() only: drains Core-0 log lines cleanly between telemetry JSON frames.
+  void flushSerialLogs() {
+    if (!_enabled || _mutex == nullptr) return;
+    String logs;
+    if (xSemaphoreTake(_mutex, 0) == pdTRUE) {
+      if (_pendingSerialLogs.length() > 0) {
+        logs = _pendingSerialLogs;
+        _pendingSerialLogs = "";
+      }
+      xSemaphoreGive(_mutex);
+    }
+    if (logs.length() > 0) {
+      Serial.print(logs);
+    }
+  }
+
+  void copyIpStr(char* out, size_t maxLen) const {
+    if (out == nullptr || maxLen == 0) return;
+    out[0] = '\0';
+    if (_mutex == nullptr) return;
+    if (xSemaphoreTake(_mutex, 0) == pdTRUE) {
+      snprintf(out, maxLen, "%s", _ipStr);
+      xSemaphoreGive(_mutex);
+    }
+  }
+
   bool isEnabled() const { return _enabled; }
   bool isConnected() const { return _wifiConnected; }
   int getWifiStatusCode() const { return _wifiStatusCode; }
@@ -108,6 +137,7 @@ public:
   bool isAuthOk() const { return _authOk; }
   int getLastHttpCode() const { return _lastHttpCode; }
   uint32_t getPostCount() const { return _postCount; }
+  const char* getStageStr() const { return _stageStr; }
 
 private:
   inline static WifiTelemetryClient* s_instance = nullptr;
@@ -128,6 +158,9 @@ private:
   volatile bool _authOk = false;
   volatile int _lastHttpCode = 0;
   volatile uint32_t _postCount = 0;
+  const char* volatile _stageStr = "DISABLED";
+  char _ipStr[20] = "";
+  String _pendingSerialLogs;
   bool _simStoppedOnce = false;
   bool _scanPrintedOnce = false;
   unsigned long _lastWifiBeginMs = 0;
@@ -309,31 +342,55 @@ private:
     }
   }
 
-  void printDiagnosticScan() {
+  void queueSerialLog(const String& line) {
+    if (_mutex == nullptr) return;
+    if (xSemaphoreTake(_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+      if (_pendingSerialLogs.length() < 1536) {
+        _pendingSerialLogs += line;
+        if (!line.endsWith("\n")) {
+          _pendingSerialLogs += "\n";
+        }
+      }
+      xSemaphoreGive(_mutex);
+    }
+  }
+
+  void setIpStr(const String& ip) {
+    if (_mutex == nullptr) return;
+    if (xSemaphoreTake(_mutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+      snprintf(_ipStr, sizeof(_ipStr), "%s", ip.c_str());
+      xSemaphoreGive(_mutex);
+    }
+  }
+
+  void emitDiagnosticScan() {
     int n = WiFi.scanNetworks(false, false);
     bool targetSeen = false;
-    Serial.print("{\"type\":\"wifi_scan\",\"channels\":\"1-13(2.4GHz)\",\"count\":");
-    Serial.print(n);
-    Serial.print(",\"networks\":[");
+    String line;
+    line.reserve(512);
+    line += "{\"type\":\"wifi_scan\",\"channels\":\"1-13(2.4GHz)\",\"count\":";
+    line += String(n);
+    line += ",\"networks\":[";
     int limit = min(n, 10);
     for (int i = 0; i < limit; i++) {
       String foundSsid = WiFi.SSID(i);
       if (foundSsid == _ssid) targetSeen = true;
-      if (i > 0) Serial.print(",");
-      Serial.print("{\"ssid\":\"");
-      Serial.print(foundSsid);
-      Serial.print("\",\"ch\":");
-      Serial.print(WiFi.channel(i));
-      Serial.print(",\"rssi\":");
-      Serial.print(WiFi.RSSI(i));
-      Serial.print(",\"enc\":");
-      Serial.print((int)WiFi.encryptionType(i));
-      Serial.print("}");
+      if (i > 0) line += ",";
+      line += "{\"ssid\":\"";
+      line += foundSsid;
+      line += "\",\"ch\":";
+      line += String(WiFi.channel(i));
+      line += ",\"rssi\":";
+      line += String(WiFi.RSSI(i));
+      line += ",\"enc\":";
+      line += String((int)WiFi.encryptionType(i));
+      line += "}";
     }
-    Serial.print("],\"target_found_24ghz\":");
-    Serial.print(targetSeen ? "true" : "false");
-    Serial.println("}");
+    line += "],\"target_found_24ghz\":";
+    line += (targetSeen ? "true" : "false");
+    line += "}";
     WiFi.scanDelete();
+    queueSerialLog(line);
   }
 
   bool ensureWifiConnected() {
@@ -343,27 +400,32 @@ private:
       if (!_wifiConnected) {
         _wifiConnected = true;
         _scanPrintedOnce = false;
-        Serial.printf("{\"type\":\"wifi_status\",\"connected\":true,\"ip\":\"%s\",\"rssi\":%d}\n",
-                      WiFi.localIP().toString().c_str(), WiFi.RSSI());
+        String ip = WiFi.localIP().toString();
+        setIpStr(ip);
+        if (_postCount == 0 && !_authOk) {
+          _stageStr = "CONNECTED";
+        }
+        queueSerialLog("{\"type\":\"wifi_status\",\"connected\":true,\"ip\":\"" + ip + "\",\"rssi\":" + String(WiFi.RSSI()) + "}");
       }
       return true;
     }
 
     _wifiConnected = false;
+    _stageStr = "CONNECTING";
+    setIpStr("");
     unsigned long now = millis();
     if (_lastWifiBeginMs == 0 || (now - _lastWifiBeginMs) >= 20000UL) {
       if (_lastWifiBeginMs > 0) {
         if (!_scanPrintedOnce) {
           _scanPrintedOnce = true;
-          printDiagnosticScan();
+          emitDiagnosticScan();
         }
         WiFi.disconnect(false);
         vTaskDelay(pdMS_TO_TICKS(100));
       }
       WiFi.begin(_ssid.c_str(), _password.c_str());
       _lastWifiBeginMs = now;
-      Serial.printf("{\"type\":\"wifi_status\",\"connected\":false,\"status_code\":%d,\"disconnect_reason\":%d,\"detail\":\"Connecting to 2.4GHz WiFi (ch 1-13)\"}\n",
-                    (int)st, _lastDisconnectReason);
+      queueSerialLog("{\"type\":\"wifi_status\",\"connected\":false,\"status_code\":" + String((int)st) + ",\"disconnect_reason\":" + String(_lastDisconnectReason) + ",\"detail\":\"Connecting to 2.4GHz WiFi (ch 1-13)\"}");
     }
 
     unsigned long waitStart = millis();
@@ -375,8 +437,10 @@ private:
     _wifiConnected = (st == WL_CONNECTED);
     if (_wifiConnected) {
       _scanPrintedOnce = false;
-      Serial.printf("{\"type\":\"wifi_status\",\"connected\":true,\"ip\":\"%s\",\"rssi\":%d}\n",
-                    WiFi.localIP().toString().c_str(), WiFi.RSSI());
+      String ip = WiFi.localIP().toString();
+      setIpStr(ip);
+      _stageStr = "CONNECTED";
+      queueSerialLog("{\"type\":\"wifi_status\",\"connected\":true,\"ip\":\"" + ip + "\",\"rssi\":" + String(WiFi.RSSI()) + "}");
     }
     return _wifiConnected;
   }
@@ -386,7 +450,7 @@ private:
     client.setInsecure();  // Embedded IoT TLS to Render endpoint
     client.setHandshakeTimeout(15);
     HTTPClient http;
-    http.setTimeout(15000);
+    http.setTimeout(20000);
     String url = _apiBase + path;
     if (!http.begin(client, url)) {
       return -1;
@@ -408,6 +472,7 @@ private:
       _authOk = (_jwtToken.length() > 0);
       return;
     }
+    _stageStr = "AUTH_IN_FLIGHT";
     String loginBody = "{\"username\":\"" + _apiUser + "\",\"password\":\"" + _apiPass + "\"}";
     String resp;
     int code = postJson("/auth/login", loginBody, false, &resp);
@@ -416,13 +481,15 @@ private:
       if (tok.length() > 0) {
         _jwtToken = tok;
         _authOk = true;
-        Serial.println("{\"type\":\"wifi_status\",\"auth\":\"OK\"}");
+        _stageStr = "AUTH_OK";
+        queueSerialLog("{\"type\":\"wifi_status\",\"auth\":\"OK\"}");
         return;
       }
     }
     _authOk = false;
     _lastHttpCode = code;
-    Serial.printf("{\"type\":\"wifi_status\",\"auth\":\"HTTP_%d\"}\n", code);
+    _stageStr = "AUTH_ERR";
+    queueSerialLog("{\"type\":\"wifi_status\",\"auth\":\"HTTP_" + String(code) + "\"}");
   }
 
   void runTask() {
@@ -436,11 +503,9 @@ private:
       }
 
       ensureAuthenticated();
-      if (!_simStoppedOnce && _jwtToken.length() > 0) {
-        int sc = postJson("/simulation/stop", "{}", true);
-        if (sc >= 200 && sc < 300) {
-          _simStoppedOnce = true;
-        }
+      if (!_authOk) {
+        vTaskDelay(pdMS_TO_TICKS(3000));
+        continue;
       }
 
       String payload;
@@ -455,19 +520,31 @@ private:
       }
 
       if (hasWork) {
+        _stageStr = "POST_IN_FLIGHT";
         String resp;
         int code = postJson("/telemetry/ingest", payload, true, &resp);
         if (code == 401 && _apiPass.length() > 0) {
           _jwtToken = "";
           ensureAuthenticated();
-          code = postJson("/telemetry/ingest", payload, true, &resp);
+          if (_authOk) {
+            _stageStr = "POST_IN_FLIGHT";
+            code = postJson("/telemetry/ingest", payload, true, &resp);
+          }
         }
         _lastHttpCode = code;
         if (code >= 200 && code < 300) {
           _postCount++;
+          _stageStr = "OK";
+          if (!_simStoppedOnce) {
+            int sc = postJson("/simulation/stop", "{}", true);
+            if (sc >= 200 && sc < 300) {
+              _simStoppedOnce = true;
+            }
+          }
+        } else {
+          _stageStr = "POST_ERR";
         }
-        Serial.printf("{\"type\":\"wifi_telemetry_status\",\"http_code\":%d,\"posts\":%lu,\"connected\":%s}\n",
-                      code, (unsigned long)_postCount, _wifiConnected ? "true" : "false");
+        queueSerialLog("{\"type\":\"wifi_telemetry_status\",\"http_code\":" + String(code) + ",\"posts\":" + String((unsigned long)_postCount) + ",\"connected\":" + String(_wifiConnected ? "true" : "false") + "}");
       }
     }
   }

@@ -121,6 +121,8 @@ void loop() {
   unsigned long now = millis();
   if (now - lastTelemetryMs >= TELEMETRY_INTERVAL_MS) {
     lastTelemetryMs = now;
+    char wifiIp[20];
+    wifiTelemetry.copyIpStr(wifiIp, sizeof(wifiIp));
     commsProtocol.sendTelemetry(
       sensorManager,
       motorController,
@@ -131,8 +133,11 @@ void loop() {
       wifiTelemetry.getDisconnectReason(),
       wifiTelemetry.isAuthOk(),
       wifiTelemetry.getLastHttpCode(),
-      wifiTelemetry.getPostCount()
+      wifiTelemetry.getPostCount(),
+      wifiTelemetry.getStageStr(),
+      wifiIp
     );
+    wifiTelemetry.flushSerialLogs();
   }
   wifiTelemetry.maybeQueueTelemetry(sensorManager, motorController, commsProtocol.getBootEpoch());
   commsProtocol.maybeSyncOfflineIncident(incidentRecorder);

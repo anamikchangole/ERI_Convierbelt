@@ -20,6 +20,9 @@ from backend.ml.dataset_generator import generate_synthetic_dataset
 from backend.ml.features import FEATURE_NAMES
 
 
+DATASET_VERSION = "2026-12-06-imu-orient-v2"
+
+
 def train_models(force_regenerate: bool = False) -> Dict[str, Any]:
     """Train Random Forest Classifier (supervised) and Isolation Forest (unknown anomaly detector)
     using GroupShuffleSplit by run_id so zero run leakage occurs between train and test.
@@ -125,6 +128,7 @@ def train_models(force_regenerate: bool = False) -> Dict[str, Any]:
 
     metadata = {
         "model_version": model_version,
+        "dataset_version": DATASET_VERSION,
         "trained_at": datetime.now(timezone.utc).isoformat(),
         "feature_names": FEATURE_NAMES,
         "classes": classes,

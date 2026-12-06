@@ -25,11 +25,19 @@ class MechanicalDiagnostics:
         self._temp_history: Deque[float] = deque(maxlen=30)
         self._vib_history: Deque[float] = deque(maxlen=20)
         self._rpm_history: Deque[float] = deque(maxlen=20)
+        self._prev_cmd_rpm: float = 0.0
+        self._prev_motor_status: str = "STOPPED"
+        self._startup_ramp_remaining: int = 0
+        self.in_startup_ramp: bool = False
 
     def reset(self) -> None:
         self._temp_history.clear()
         self._vib_history.clear()
         self._rpm_history.clear()
+        self._prev_cmd_rpm = 0.0
+        self._prev_motor_status = "STOPPED"
+        self._startup_ramp_remaining = 0
+        self.in_startup_ramp = False
 
     def evaluate(
         self,
@@ -66,6 +74,10 @@ class MechanicalDiagnostics:
         max_vib = float(thresholds.get("max_safe_vibration_rms", 1.8))
 
         if motor_status == "STOPPED" and cmd_rpm <= 0.5:
+            self._prev_cmd_rpm = cmd_rpm
+            self._prev_motor_status = motor_status
+            self._startup_ramp_remaining = 0
+            self.in_startup_ramp = False
             # Check thermal overheat even while stopped
             if temp >= max_temp:
                 return MechanicalDiagnosis(
@@ -102,6 +114,37 @@ class MechanicalDiagnostics:
 
         temp_elevated = temp > (max_temp - 12.0) or temp_rise > 3.0
         temp_critical = temp >= max_temp
+
+        # Allow brief open-loop PWM soft-start ramp from rest without flagging RPM sag
+        if cmd_rpm > 5.0 and motor_status == "RUNNING":
+            if self._prev_cmd_rpm <= 5.0 or self._prev_motor_status != "RUNNING":
+                self._startup_ramp_remaining = 5
+            prev_rpm = self._rpm_history[-2] if len(self._rpm_history) >= 2 else 0.0
+            ramping_cleanly = (
+                self._startup_ramp_remaining > 0
+                and act_rpm >= 5.0
+                and act_rpm >= prev_rpm - 2.0
+                and not vib_elevated
+                and not temp_elevated
+                and not temp_critical
+                and not vib_critical
+            )
+            if rpm_drop_ratio <= 0.18:
+                self._startup_ramp_remaining = 0
+                suppress_startup_rpm_sag = False
+            elif ramping_cleanly:
+                self._startup_ramp_remaining -= 1
+                suppress_startup_rpm_sag = True
+            else:
+                self._startup_ramp_remaining = 0
+                suppress_startup_rpm_sag = False
+        else:
+            self._startup_ramp_remaining = 0
+            suppress_startup_rpm_sag = False
+
+        self._prev_cmd_rpm = cmd_rpm
+        self._prev_motor_status = motor_status
+        self.in_startup_ramp = suppress_startup_rpm_sag
 
         # Belt slippage (only when independent belt-speed sensor exists)
         if has_belt_rpm and "belt_rpm" in telemetry:
@@ -246,7 +289,7 @@ class MechanicalDiagnostics:
             single_anomalies.append(f"Temperature {temp:.1f}°C >= {max_temp:.1f}°C")
         if vib_critical:
             single_anomalies.append(f"Vibration RMS {vib:.2f} >= {max_vib:.2f} m/s^2")
-        if rpm_reduced:
+        if rpm_reduced and not suppress_startup_rpm_sag:
             single_anomalies.append(f"RPM sag ({act_rpm:.1f} vs {cmd_rpm:.1f}) without secondary corroboration")
 
         if single_anomalies:

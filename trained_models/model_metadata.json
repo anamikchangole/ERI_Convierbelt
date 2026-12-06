@@ -1,6 +1,7 @@
 {
-  "model_version": "rf-iso-20261206074628",
-  "trained_at": "2026-12-06T07:46:28.458964+00:00",
+  "model_version": "rf-iso-20261206174948",
+  "dataset_version": "2026-12-06-imu-orient-v2",
+  "trained_at": "2026-12-06T17:49:48.816513+00:00",
   "feature_names": [
     "commanded_rpm",
     "actual_rpm",
@@ -35,11 +36,11 @@
   "synthetic_validation": {
     "train_samples": 4800,
     "test_samples": 1600,
-    "accuracy": 0.9994,
-    "cv_mean_accuracy": 0.9981,
-    "precision_weighted": 0.9994,
-    "recall_weighted": 0.9994,
-    "f1_weighted": 0.9994,
+    "accuracy": 1.0,
+    "cv_mean_accuracy": 0.9973,
+    "precision_weighted": 1.0,
+    "recall_weighted": 1.0,
+    "f1_weighted": 1.0,
     "confusion_matrix": [
       [
         200,
@@ -84,9 +85,9 @@
       [
         0,
         0,
-        1,
         0,
-        199,
+        0,
+        200,
         0,
         0,
         0
@@ -136,9 +137,9 @@
         "support": 200.0
       },
       "Mechanical Friction": {
-        "precision": 0.9950248756218906,
+        "precision": 1.0,
         "recall": 1.0,
-        "f1-score": 0.9975062344139651,
+        "f1-score": 1.0,
         "support": 200.0
       },
       "Mechanical Overload": {
@@ -149,8 +150,8 @@
       },
       "Motor Overheating": {
         "precision": 1.0,
-        "recall": 0.995,
-        "f1-score": 0.9974937343358395,
+        "recall": 1.0,
+        "f1-score": 1.0,
         "support": 200.0
       },
       "Motor Stall": {
@@ -171,17 +172,17 @@
         "f1-score": 1.0,
         "support": 200.0
       },
-      "accuracy": 0.999375,
+      "accuracy": 1.0,
       "macro avg": {
-        "precision": 0.9993781094527363,
-        "recall": 0.999375,
-        "f1-score": 0.9993749960937256,
+        "precision": 1.0,
+        "recall": 1.0,
+        "f1-score": 1.0,
         "support": 1600.0
       },
       "weighted avg": {
-        "precision": 0.9993781094527364,
-        "recall": 0.999375,
-        "f1-score": 0.9993749960937257,
+        "precision": 1.0,
+        "recall": 1.0,
+        "f1-score": 1.0,
         "support": 1600.0
       }
     }
@@ -193,23 +194,23 @@
     "note": "No labelled physical ESP32 hardware observations recorded yet."
   },
   "feature_importances": {
-    "commanded_rpm": 0.0049,
-    "actual_rpm": 0.0323,
-    "rpm_deviation": 0.0368,
-    "rpm_ratio": 0.0875,
-    "rpm_loss_pct": 0.0674,
-    "temperature": 0.0835,
-    "temp_rate_of_change": 0.0943,
-    "vibration_rms": 0.1703,
-    "vib_per_100rpm": 0.0961,
-    "thermal_vib_ratio": 0.0731,
-    "acceleration_x": 0.0075,
-    "acceleration_y": 0.0057,
-    "acceleration_z": 0.0077,
-    "accel_lateral_mag": 0.0242,
-    "accel_gravity_err": 0.0297,
-    "pwm_duty": 0.0054,
-    "sensor_health_score": 0.0865,
-    "comm_verified": 0.0872
+    "commanded_rpm": 0.0093,
+    "actual_rpm": 0.0391,
+    "rpm_deviation": 0.036,
+    "rpm_ratio": 0.0974,
+    "rpm_loss_pct": 0.0819,
+    "temperature": 0.0782,
+    "temp_rate_of_change": 0.1041,
+    "vibration_rms": 0.1775,
+    "vib_per_100rpm": 0.096,
+    "thermal_vib_ratio": 0.0714,
+    "acceleration_x": 0.0015,
+    "acceleration_y": 0.0016,
+    "acceleration_z": 0.0012,
+    "accel_lateral_mag": 0.0067,
+    "accel_gravity_err": 0.0184,
+    "pwm_duty": 0.0101,
+    "sensor_health_score": 0.0861,
+    "comm_verified": 0.0835
   }
 }

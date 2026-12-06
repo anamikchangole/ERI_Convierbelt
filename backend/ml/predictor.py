@@ -6,7 +6,7 @@ import numpy as np
 
 from backend.config import settings
 from backend.ml.features import CLASS_TO_CATEGORY, FEATURE_NAMES, vector_to_list
-from backend.ml.trainer import train_models
+from backend.ml.trainer import DATASET_VERSION, train_models
 
 
 class MLPredictor:
@@ -26,8 +26,20 @@ class MLPredictor:
         scaler_path = settings.trained_models_dir / "scaler.joblib"
         meta_path = settings.trained_models_dir / "model_metadata.json"
 
-        if not (rf_path.exists() and iso_path.exists() and scaler_path.exists()):
-            train_models(force_regenerate=False)
+        needs_retrain = not (rf_path.exists() and iso_path.exists() and scaler_path.exists())
+        if not needs_retrain and meta_path.exists():
+            try:
+                with open(meta_path, "r", encoding="utf-8") as f:
+                    meta = json.load(f)
+                if meta.get("dataset_version") != DATASET_VERSION:
+                    needs_retrain = True
+            except Exception:
+                needs_retrain = True
+        elif not meta_path.exists():
+            needs_retrain = True
+
+        if needs_retrain:
+            train_models(force_regenerate=True)
 
         self.rf_model = joblib.load(rf_path)
         self.iso_model = joblib.load(iso_path)

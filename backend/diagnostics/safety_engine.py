@@ -73,6 +73,49 @@ class SafetyEngine:
         self.latest_state = {}
 
     @staticmethod
+    def _is_ml_unknown_anomaly_actionable(
+        feature_dict: Dict[str, float],
+        cal: Dict[str, float],
+        ml_result: Dict[str, Any],
+        startup_ramp_active: bool = False,
+    ) -> bool:
+        """Suppress Isolation Forest novelty triggers when RF predicts Normal and physical metrics are nominal.
+
+        Prevents inverted/tilted IMU mounting orientations or low steady RPM setpoints from triggering
+        false MECHANICAL_FAULT banners when gravity magnitude, vibration, temperature, and speed are healthy.
+        """
+        if not ml_result.get("is_unknown_anomaly"):
+            return False
+        if not startup_ramp_active and (
+            ml_result.get("predicted_label") != "Normal"
+            or float(ml_result.get("confidence", 0.0) or 0.0) < 0.50
+        ):
+            return True
+
+        max_temp = float(cal.get("max_safe_temp_c", 65.0))
+        cmd_rpm = float(feature_dict.get("commanded_rpm", 0.0) or 0.0)
+        act_rpm = float(feature_dict.get("actual_rpm", 0.0) or 0.0)
+        rpm_loss = float(feature_dict.get("rpm_loss_pct", 0.0) or 0.0)
+        temp = float(feature_dict.get("temperature", 25.0) or 25.0)
+        temp_roc = abs(float(feature_dict.get("temp_rate_of_change", 0.0) or 0.0))
+        vib = float(feature_dict.get("vibration_rms", 0.0) or 0.0)
+        grav_err = float(feature_dict.get("accel_gravity_err", 0.0) or 0.0)
+        sensor_score = float(feature_dict.get("sensor_health_score", 1.0) or 0.0)
+        comm_verified = float(feature_dict.get("comm_verified", 1.0) or 0.0)
+
+        speed_nominal = startup_ramp_active or (cmd_rpm <= 5.0 and act_rpm <= 5.0) or (-0.20 <= rpm_loss <= 0.18)
+        physically_nominal = (
+            sensor_score >= 1.0
+            and comm_verified >= 1.0
+            and temp < (max_temp - 10.0)
+            and temp_roc < 0.25
+            and vib < 0.45
+            and grav_err <= 1.2
+            and speed_nominal
+        )
+        return not physically_nominal
+
+    @staticmethod
     def _build_doc_key(doc: Dict[str, Any]) -> str:
         return "|".join(
             [
@@ -188,7 +231,9 @@ class SafetyEngine:
                 "corroborating_signals": mech_diag.corroborating_signals,
                 "evidence_summary": mech_diag.evidence_summary,
             }
-        elif ml_result["is_unknown_anomaly"]:
+        elif self._is_ml_unknown_anomaly_actionable(
+            feature_dict, cal, ml_result, startup_ramp_active=self.mechanical_diag.in_startup_ramp
+        ):
             operational_state = "MECHANICAL_FAULT"
             det_evidence = {"isolation_forest_score": ml_result["anomaly_score"]}
 
@@ -517,7 +562,9 @@ class SafetyEngine:
                 "corroborating_signals": mech_diag.corroborating_signals,
                 "evidence_summary": mech_diag.evidence_summary,
             }
-        elif ml_result["is_unknown_anomaly"]:
+        elif self._is_ml_unknown_anomaly_actionable(
+            feature_dict, cal, ml_result, startup_ramp_active=self.mechanical_diag.in_startup_ramp
+        ):
             operational_state = "MECHANICAL_FAULT"
             incident_category = "Mechanical Fault"
             probable_subtype = "Unknown anomaly (Isolation Forest outlier)"

@@ -1694,3 +1694,50 @@ def test_serial_to_render_bridge_parsers_and_ingest():
         body = res.json()
         assert body["operational_state"] == "NORMAL"
         assert body["db_persisted"] is True
+
+
+def test_soft_start_ramp_and_tilted_inverted_imu_stay_normal():
+    """Verify soft-start PWM ramping and tilted/inverted MPU6500 hardware stay NORMAL,
+    while genuine post-ramp speed sag still raises Suspected mechanical fault."""
+    mech = MechanicalDiagnostics()
+    limits = {"max_safe_temp_c": 65.0, "max_safe_vibration_rms": 1.8}
+
+    # 1. Idle -> soft-start ramp up to 50 RPM must NOT trigger Suspected mechanical fault
+    assert not mech.evaluate(_normal_telemetry(commanded_rpm=0.0, actual_rpm=0.0, motor_status="STOPPED"), limits).fault_detected
+    d_ramp1 = mech.evaluate(_normal_telemetry(commanded_rpm=50.0, actual_rpm=21.2, vibration_rms=0.14, pwm_duty=18), limits)
+    assert not d_ramp1.fault_detected
+    d_ramp2 = mech.evaluate(_normal_telemetry(commanded_rpm=50.0, actual_rpm=39.35, vibration_rms=0.17, pwm_duty=24), limits)
+    assert not d_ramp2.fault_detected
+    d_steady = mech.evaluate(_normal_telemetry(commanded_rpm=50.0, actual_rpm=48.1, vibration_rms=0.17, pwm_duty=29), limits)
+    assert not d_steady.fault_detected
+
+    # 2. Sudden RPM collapse AFTER reaching steady speed MUST still trigger Suspected mechanical fault
+    d_sag = mech.evaluate(_normal_telemetry(commanded_rpm=50.0, actual_rpm=25.0, vibration_rms=0.17, pwm_duty=29), limits)
+    assert d_sag.fault_detected
+    assert d_sag.fault_subtype == "Suspected mechanical fault"
+
+    # 3. End-to-end SafetyEngine / API ingest with inverted & tilted MPU6500 hardware at 50 RPM
+    with TestClient(app) as client:
+        client.post("/api/system/reset-all")
+        common_hw = {
+            "device_id": settings.device_id,
+            "source_mode": "HARDWARE",
+            "temperature": 26.84,
+            "temperature_1": 26.81,
+            "temperature_2": 26.88,
+            "acceleration_x": -1.29,
+            "acceleration_y": -0.25,
+            "acceleration_z": -9.16,
+            "sensor_health": {"MPU6500": "HEALTHY", "DS18B20_1": "HEALTHY", "DS18B20_2": "HEALTHY", "A3144": "HEALTHY"},
+        }
+        r0 = client.post("/api/telemetry/ingest", json={**common_hw, "sequence": 1, "commanded_rpm": 0.0, "actual_rpm": 0.0, "vibration_rms": 0.015, "pwm_duty": 0, "motor_status": "STOPPED"}).json()
+        assert r0["operational_state"] == "NORMAL"
+        assert r0["active_incident"] is None
+
+        r1 = client.post("/api/telemetry/ingest", json={**common_hw, "sequence": 2, "commanded_rpm": 50.0, "actual_rpm": 21.2, "vibration_rms": 0.14, "pwm_duty": 18, "motor_status": "RUNNING"}).json()
+        assert r1["operational_state"] == "NORMAL"
+        assert r1["active_incident"] is None
+
+        r2 = client.post("/api/telemetry/ingest", json={**common_hw, "sequence": 3, "commanded_rpm": 50.0, "actual_rpm": 48.1, "vibration_rms": 0.17, "pwm_duty": 29, "motor_status": "RUNNING"}).json()
+        assert r2["operational_state"] == "NORMAL"
+        assert r2["active_incident"] is None

@@ -1767,12 +1767,25 @@ def test_simulator_overspeed_report_mark_fixed_and_wifi_commands():
         assert last_step is not None
         assert last_step["operational_state"] == "MECHANICAL_FAULT"
         assert last_step["active_incident"] is not None
-        assert "OVERSPEED" in last_step["active_incident"]["probable_subtype"]
+        assert "OVERSPEED" in last_step["active_incident"]["probable_subtype"], (
+            last_step["active_incident"],
+            last_step.get("telemetry"),
+            last_step.get("deterministic_evidence"),
+            last_step.get("ai_prediction"),
+        )
         inc_id = last_step["active_incident"]["incident_id"]
         assert last_step["active_incident"].get("report_id") is not None
 
         reps = client.get("/api/reports").json()["items"]
-        assert any(r["incident_id"] == inc_id and r["format"] == "PDF" for r in reps)
+        matched_rep = next((r for r in reps if r["incident_id"] == inc_id and r["format"] == "PDF"), None)
+        assert matched_rep is not None
+        # Ephemeral-disk resilience: delete PDF on disk and verify download auto-regenerates it from MongoDB
+        rep_path = settings.generated_reports_dir / matched_rep["file_name"]
+        if rep_path.exists():
+            rep_path.unlink()
+        dl_regen = client.get(f"/api/reports/download/{matched_rep['report_id']}")
+        assert dl_regen.status_code == 200
+        assert len(dl_regen.content) > 1000
 
         # 3. Mark Fixed resolves incident and returns simulator back to Normal
         r_fix = client.post("/api/simulator/action", json={"action": "MARK_FIXED", "mode": "SIMULATION"}).json()

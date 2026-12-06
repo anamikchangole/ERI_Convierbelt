@@ -1406,8 +1406,23 @@ def list_reports(
 @router.get("/reports/download/{report_id}")
 def download_report(report_id: str, db: Database = Depends(get_db)):
     rec = db["reports"].find_one({"report_id": report_id})
-    if not rec or not Path(rec["file_path"]).exists():
+    if not rec:
         raise HTTPException(status_code=404, detail="Report file not found")
+
+    file_path = Path(rec["file_path"])
+    if not file_path.exists():
+        # Ephemeral host disks (e.g., Render) wipe generated_reports/ on redeploy; regenerate from MongoDB incident
+        inc_doc = db["incidents"].find_one({"incident_id": rec.get("incident_id")})
+        if not inc_doc:
+            raise HTTPException(status_code=404, detail="Report file not found")
+        fmt = (rec.get("report_format") or "PDF").upper()
+        regen = runtime.safety_engine.report_generator.generate(Incident.from_doc(inc_doc), fmt=fmt)
+        file_path = Path(regen["file_path"])
+        db["reports"].update_one(
+            {"report_id": report_id},
+            {"$set": {"file_path": str(file_path), "file_size_bytes": regen["file_size_bytes"]}},
+        )
+
     media_types = {
         "PDF": "application/pdf",
         "HTML": "text/html",
@@ -1415,8 +1430,8 @@ def download_report(report_id: str, db: Database = Depends(get_db)):
         "CSV": "text/csv",
     }
     return FileResponse(
-        path=rec["file_path"],
-        filename=Path(rec["file_path"]).name,
+        path=str(file_path),
+        filename=file_path.name,
         media_type=media_types.get(rec["report_format"], "application/octet-stream"),
     )
 

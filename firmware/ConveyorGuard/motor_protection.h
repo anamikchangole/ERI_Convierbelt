@@ -293,8 +293,8 @@ public:
     const SensorTelemetry& s = sensors.getData();
     bool t1Over = (s.temp1Status == SENSOR_HEALTHY && !isnan(s.temperature1C) && s.temperature1C > _thresholds.maxTempC);
     bool t2Over = (s.temp2Status == SENSOR_HEALTHY && !isnan(s.temperature2C) && s.temperature2C > _thresholds.maxTempC);
-    if (t1Over || t2Over || s.vibrationRms > _thresholds.maxVibrationRms) {
-      rejectReason = "UNSAFE_PHYSICAL_LIMIT: Temperature or vibration exceeds safe threshold";
+    if (t1Over || t2Over) {
+      rejectReason = "UNSAFE_PHYSICAL_LIMIT: Temperature exceeds safe threshold";
       _motorShutdownReason = rejectReason;
       return false;
     }
@@ -310,6 +310,7 @@ public:
     _activeScenario = "NONE";
     _activeSubtype = "standalone_local_run";
     _stallStartMs = 0;
+    _vibFaultStartMs = 0;
     _motorStartMs = millis();
     applyOutputs();
     return true;
@@ -406,6 +407,7 @@ public:
     _activeScenario = "NORMAL";
     _activeSubtype = "nominal_run";
     _stallStartMs = 0;
+    _vibFaultStartMs = 0;
     _motorStartMs = millis();
     applyOutputs();
     return true;
@@ -534,6 +536,7 @@ public:
       _systemState = SYS_NORMAL_RUNNING;
       _motorStartMs = millis();
       _stallStartMs = 0;
+      _vibFaultStartMs = 0;
       applyOutputs();
       return true;
     }
@@ -544,6 +547,7 @@ public:
     _systemState = SYS_DEMO_ACTIVE;
     _motorStartMs = millis();
     _stallStartMs = 0;
+    _vibFaultStartMs = 0;
     _kickstartActive = (sensors.getData().actualRpm < 2.0f) && (_thresholds.kickstartDurationMs > 0);
 
     if (scenario == "MECHANICAL_FAULT") {
@@ -600,6 +604,7 @@ public:
     _commandedRpm = 0.0f;
     _pwmDutyPct = 0;
     _stallStartMs = 0;
+    _vibFaultStartMs = 0;
     _systemState = SYS_FAULT_LATCHED;
     applyOutputs();
   }
@@ -705,10 +710,18 @@ public:
       return;
     }
 
-    // 4. Real physical excessive vibration check
-    if (s.mpu6500Status == SENSOR_HEALTHY && s.vibrationRms > _thresholds.maxVibrationRms) {
-      latchFault("GENUINE_EXCESSIVE_VIBRATION", true);
-      return;
+    // 4. Real physical excessive vibration check (active ONLY while motor is running,
+    //    after kickstart/button-release settle window and sustained >= VIBRATION_SUSTAIN_MS,
+    //    so touching the rig or pressing onboard BOOT while stopped cannot false-latch)
+    if (isRunning && (now - _motorStartMs) >= VIBRATION_START_SETTLE_MS &&
+        s.mpu6500Status == SENSOR_HEALTHY && s.vibrationRms > _thresholds.maxVibrationRms) {
+      if (_vibFaultStartMs == 0) _vibFaultStartMs = now;
+      if ((now - _vibFaultStartMs) >= VIBRATION_SUSTAIN_MS) {
+        latchFault("GENUINE_EXCESSIVE_VIBRATION", true);
+        return;
+      }
+    } else {
+      _vibFaultStartMs = 0;
     }
 
     // 5. Real physical stall check with speed-aware startup grace time
@@ -824,6 +837,7 @@ private:
   unsigned long _lastHeartbeatMs = 0;
   unsigned long _motorStartMs = 0;
   unsigned long _stallStartMs = 0;
+  unsigned long _vibFaultStartMs = 0;
   unsigned long _demoStartMs = 0;
   uint32_t _demoDurationMs = DEMO_DURATION_MS;
 

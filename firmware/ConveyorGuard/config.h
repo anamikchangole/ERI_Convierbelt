@@ -90,6 +90,8 @@
 #define DEFAULT_MIN_MOTOR_RPM           20.0f
 #define DEFAULT_MAX_TEMP_C              65.0f
 #define DEFAULT_MAX_VIBRATION_RMS       1.80f   // m/s^2 dynamic RMS
+#define VIBRATION_START_SETTLE_MS       1000UL  // Ignore button-release / kickstart mechanical transient
+#define VIBRATION_SUSTAIN_MS            400UL   // Require sustained excess vibration while running
 #define DEFAULT_STALL_TIMEOUT_MS        2500UL  // Commanded > 25 RPM but actual < 5 RPM
 #define DEFAULT_DEMO_SPEED_REDUCTION    0.65f   // Safe bounded speed factor during mech demo
 

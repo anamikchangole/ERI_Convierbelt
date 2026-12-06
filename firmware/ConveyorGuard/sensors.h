@@ -143,6 +143,7 @@ private:
   unsigned long _lastTempReqMs = 0;
   bool _tempConversionPending = false;
   uint8_t _mpuErrorCount = 0;
+  uint8_t _mpuCfgCheckTicks = 0;
   uint8_t _ds1ErrorCount = 0;
   uint8_t _ds2ErrorCount = 0;
 
@@ -236,6 +237,11 @@ private:
 
     _data.mpu6500Status = SENSOR_HEALTHY;
     _mpuErrorCount = 0;
+    _mpuCfgCheckTicks = 0;
+    _gravityInitialized = false;
+    _vibIdx = 0;
+    _vibCount = 0;
+    _data.vibrationRms = 0.0f;
     return true;
   }
 
@@ -351,6 +357,20 @@ private:
       if (_data.mpu6500Status != SENSOR_HEALTHY) return;
     }
 
+    // Periodically confirm MPU6500 did not brown-out/reset back to +-2g (ACCEL_CONFIG 0x00) or SLEEP
+    _mpuCfgCheckTicks++;
+    if (_mpuCfgCheckTicks >= 10) {
+      _mpuCfgCheckTicks = 0;
+      uint8_t pwr = 0, cfg = 0;
+      if (!readRegisters(I2C_ADDR_MPU6500, 0x6B, 1, &pwr) ||
+          !readRegisters(I2C_ADDR_MPU6500, 0x1C, 1, &cfg) ||
+          (pwr & 0x40) != 0 ||
+          (cfg & 0x18) != 0x08) {
+        initMPU6500();
+        return;
+      }
+    }
+
     uint8_t buf[6] = {0};
     if (!readRegisters(I2C_ADDR_MPU6500, 0x3B /* ACCEL_XOUT_H */, 6, buf)) {
       _mpuErrorCount++;
@@ -402,6 +422,18 @@ private:
     float dy = ay - _gravY;
     float dz = az - _gravZ;
     float dynMagSq = dx * dx + dy * dy + dz * dz;
+
+    // If a sudden large step occurred, immediately verify ACCEL_CONFIG didn't POR-reset to +-2g (16384 LSB/g)
+    if (dynMagSq > 4.0f) {
+      uint8_t pwr = 0, cfg = 0;
+      if (!readRegisters(I2C_ADDR_MPU6500, 0x6B, 1, &pwr) ||
+          !readRegisters(I2C_ADDR_MPU6500, 0x1C, 1, &cfg) ||
+          (pwr & 0x40) != 0 ||
+          (cfg & 0x18) != 0x08) {
+        initMPU6500();
+        return;
+      }
+    }
 
     _vibSqBuffer[_vibIdx] = dynMagSq;
     _vibIdx = (_vibIdx + 1) % VIB_WINDOW;

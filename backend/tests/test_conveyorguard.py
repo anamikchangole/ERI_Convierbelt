@@ -1741,3 +1741,104 @@ def test_soft_start_ramp_and_tilted_inverted_imu_stay_normal():
         r2 = client.post("/api/telemetry/ingest", json={**common_hw, "sequence": 3, "commanded_rpm": 50.0, "actual_rpm": 48.1, "vibration_rms": 0.17, "pwm_duty": 29, "motor_status": "RUNNING"}).json()
         assert r2["operational_state"] == "NORMAL"
         assert r2["active_incident"] is None
+
+
+def test_simulator_overspeed_report_mark_fixed_and_wifi_commands():
+    """Verify 1-click Normal, Mechanical Fault (>50 RPM ramp + auto incident/PDF report),
+    and Mark Fixed across both Software Simulator and Wi-Fi ESP32 command channel."""
+    with TestClient(app) as client:
+        client.post("/api/system/reset-all")
+
+        # 1. Software Simulator: Normal (30-40 RPM)
+        r_norm = client.post("/api/simulator/action", json={"action": "NORMAL", "mode": "SIMULATION"}).json()
+        assert r_norm["accepted"] is True
+        s_norm = client.post("/api/simulation/step").json()
+        assert s_norm["operational_state"] == "NORMAL"
+        assert 30.0 <= s_norm["telemetry"]["commanded_rpm"] <= 40.0
+
+        # 2. Software Simulator: Mechanical Fault ramps past 50 RPM, logs incident & auto-generates PDF report
+        r_fault = client.post("/api/simulator/action", json={"action": "MECHANICAL_FAULT", "mode": "SIMULATION"}).json()
+        assert r_fault["accepted"] is True
+        last_step = None
+        for _ in range(10):
+            last_step = client.post("/api/simulation/step").json()
+            if last_step.get("active_incident"):
+                break
+        assert last_step is not None
+        assert last_step["operational_state"] == "MECHANICAL_FAULT"
+        assert last_step["active_incident"] is not None
+        assert "OVERSPEED" in last_step["active_incident"]["probable_subtype"]
+        inc_id = last_step["active_incident"]["incident_id"]
+        assert last_step["active_incident"].get("report_id") is not None
+
+        reps = client.get("/api/reports").json()["items"]
+        assert any(r["incident_id"] == inc_id and r["format"] == "PDF" for r in reps)
+
+        # 3. Mark Fixed resolves incident and returns simulator back to Normal
+        r_fix = client.post("/api/simulator/action", json={"action": "MARK_FIXED", "mode": "SIMULATION"}).json()
+        assert r_fix["accepted"] is True
+        assert inc_id in r_fix["resolved_incidents"]
+        st_after = client.get("/api/state").json()
+        assert st_after["live"]["operational_state"] == "NORMAL"
+        assert st_after["live"]["active_incident"] is None
+        client.post("/api/simulation/stop")
+
+        # 4. Wi-Fi ESP32 Hardware Demo flow: ingest marks wifi_connected, queues TRIGGER_MECH_FAULT -> MARK_FIXED
+        ing = client.post("/api/telemetry/ingest", json={
+            "device_id": settings.device_id,
+            "source_mode": "HARDWARE",
+            "sequence": 1,
+            "commanded_rpm": 35.0,
+            "actual_rpm": 34.8,
+            "temperature": 27.0,
+            "temperature_1": 27.0,
+            "temperature_2": 27.0,
+            "vibration_rms": 0.14,
+            "acceleration_x": -1.29,
+            "acceleration_y": -0.25,
+            "acceleration_z": -9.16,
+            "pwm_duty": 22,
+            "motor_status": "RUNNING",
+        }).json()
+        assert ing["hardware_demo"]["wifi_connected"] is True
+
+        wf = client.post("/api/simulator/action", json={"action": "MECHANICAL_FAULT", "mode": "HARDWARE_DEMO"}).json()
+        assert wf["accepted"] is True
+        cmd_id = wf["wifi_command"]["cmd_id"]
+
+        polled = client.get(f"/api/device/command?device_id={settings.device_id}").json()
+        assert polled["command"] == "TRIGGER_MECH_FAULT"
+        assert polled["cmd_id"] == cmd_id
+
+        # Acknowledge and trigger overspeed trip packet -> incident + PDF report created
+        trip = client.post("/api/telemetry/ingest", json={
+            "device_id": settings.device_id,
+            "source_mode": "HARDWARE",
+            "sequence": 2,
+            "commanded_rpm": 0.0,
+            "actual_rpm": 0.0,
+            "temperature": 27.1,
+            "temperature_1": 27.1,
+            "temperature_2": 27.1,
+            "vibration_rms": 0.12,
+            "acceleration_x": -1.29,
+            "acceleration_y": -0.25,
+            "acceleration_z": -9.16,
+            "pwm_duty": 0,
+            "motor_status": "FAULT_LATCHED",
+            "fault_latched": True,
+            "genuine_fault_active": True,
+            "fault_reason": "OVERSPEED - RPM ABOVE 50",
+            "last_ack_cmd_id": cmd_id,
+            "last_ack_status": "APPLIED",
+        }).json()
+        assert trip["operational_state"] == "MECHANICAL_FAULT"
+        assert trip["active_incident"] is not None
+        hw_inc_id = trip["active_incident"]["incident_id"]
+
+        # Mark Fixed clears incident and queues MARK_FIXED for ESP32
+        wfix = client.post("/api/simulator/action", json={"action": "MARK_FIXED", "mode": "HARDWARE_DEMO"}).json()
+        assert wfix["accepted"] is True
+        assert hw_inc_id in wfix["resolved_incidents"]
+        polled_fix = client.get(f"/api/device/command?device_id={settings.device_id}").json()
+        assert polled_fix["command"] == "MARK_FIXED"

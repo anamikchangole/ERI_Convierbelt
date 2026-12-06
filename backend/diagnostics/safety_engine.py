@@ -1,3 +1,4 @@
+import threading
 import time
 import uuid
 from collections import deque
@@ -10,7 +11,7 @@ from pymongo.errors import DuplicateKeyError
 
 from backend.config import settings
 from backend.cybersecurity.ids_monitor import CyberSecurityMonitor
-from backend.database.models import coerce_utc
+from backend.database.models import Incident, coerce_utc, utcnow
 from backend.database.session import db_session, next_sequence_id
 from backend.diagnostics.mechanical import MechanicalDiagnostics
 from backend.diagnostics.sensor_health import SensorHealthMonitor
@@ -44,6 +45,8 @@ class SafetyEngine:
         self._recent_telemetry: Deque[Dict[str, Any]] = deque(maxlen=120)
         self._last_temp: Optional[float] = None
         self._last_temp_ts: Optional[float] = None
+        self._last_source_mode: Optional[str] = None
+        self._process_lock = threading.RLock()
         self._last_normal_snapshot: Optional[Dict[str, Any]] = None
         self._sample_counter: int = 0
         self._last_synced_doc_key: Optional[str] = None
@@ -64,6 +67,7 @@ class SafetyEngine:
         self._recent_telemetry.clear()
         self._last_temp = None
         self._last_temp_ts = None
+        self._last_source_mode = None
         self._last_normal_snapshot = None
         self._sample_counter = 0
         self._last_synced_doc_key = None
@@ -114,6 +118,29 @@ class SafetyEngine:
             and speed_nominal
         )
         return not physically_nominal
+
+    def _auto_generate_incident_report(self, db: Database, inc_doc: Dict[str, Any]) -> Optional[str]:
+        """Auto-generate and persist a PDF incident report whenever a new incident is logged."""
+        try:
+            inc_id = inc_doc["incident_id"]
+            existing_rep = db["reports"].find_one({"incident_id": inc_id})
+            if existing_rep:
+                return existing_rep.get("report_id")
+            inc = Incident.from_doc(inc_doc)
+            result = self.report_generator.generate(inc, fmt="PDF")
+            db["reports"].insert_one(
+                {
+                    "report_id": result["report_id"],
+                    "incident_id": inc.incident_id,
+                    "report_format": result["format"],
+                    "file_path": result["file_path"],
+                    "file_size_bytes": result["file_size_bytes"],
+                    "created_at": datetime.now(timezone.utc),
+                }
+            )
+            return result["report_id"]
+        except Exception:
+            return None
 
     @staticmethod
     def _build_doc_key(doc: Dict[str, Any]) -> str:
@@ -390,6 +417,22 @@ class SafetyEngine:
         simulated_attack: Optional[str] = None,
         hardware_demo_ctx: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
+        """Serialize telemetry pipeline execution across WS/HTTP/simulator threads."""
+        with self._process_lock:
+            return self._process_telemetry_impl(
+                telemetry,
+                source_mode=source_mode,
+                simulated_attack=simulated_attack,
+                hardware_demo_ctx=hardware_demo_ctx,
+            )
+
+    def _process_telemetry_impl(
+        self,
+        telemetry: Dict[str, Any],
+        source_mode: str = "HARDWARE",
+        simulated_attack: Optional[str] = None,
+        hardware_demo_ctx: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
         """Process one telemetry packet (from real ESP32 serial OR isolated simulator)
         through the complete hybrid diagnostic, ML, XAI, IDS, and incident pipeline.
         """
@@ -398,6 +441,12 @@ class SafetyEngine:
         now_ts = time.time()
         now_dt = datetime.now(timezone.utc)
         self._sample_counter += 1
+        if self._last_source_mode is not None and self._last_source_mode != source_mode:
+            self._last_temp = None
+            self._last_temp_ts = None
+            self.sensor_monitor.reset()
+            self.mechanical_diag.reset()
+        self._last_source_mode = source_mode
 
         # Normalize unavailable electrical measurements (INA226 physically removed) to None
         telemetry = dict(telemetry)
@@ -420,7 +469,7 @@ class SafetyEngine:
         try:
             t_num = float(temp_val)
             if self._last_temp is not None and self._last_temp_ts is not None:
-                dt_s = max(0.1, now_ts - self._last_temp_ts)
+                dt_s = max(1.0, now_ts - self._last_temp_ts)
                 temp_roc = (t_num - self._last_temp) / dt_s
             self._last_temp = t_num
             self._last_temp_ts = now_ts
@@ -985,6 +1034,7 @@ class SafetyEngine:
                                 }
                             },
                         )
+                        rep_doc = db["reports"].find_one({"incident_id": existing["incident_id"]})
                         active_incident_dict = {
                             "incident_id": existing["incident_id"],
                             "category": existing["category"],
@@ -992,43 +1042,44 @@ class SafetyEngine:
                             "severity": existing["severity"],
                             "event_count": new_count,
                             "scenario_run_id": existing.get("scenario_run_id"),
+                            "report_id": rep_doc.get("report_id") if rep_doc else None,
                             "is_new": False,
                         }
                     else:
                         inc_id = f"INC-{now_dt.strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:4].upper()}"
-                        db["incidents"].insert_one(
-                            {
-                                "incident_id": inc_id,
-                                "device_id": device_id,
-                                "timestamp": now_dt,
-                                "updated_at": now_dt,
-                                "source_mode": inc_source_mode,
-                                "category": incident_category,
-                                "probable_subtype": probable_subtype,
-                                "affected_component": affected_component,
-                                "severity": severity,
-                                "dedup_key": dedup_key,
-                                "scenario_run_id": scenario_run_id,
-                                "is_active": True,
-                                "event_count": 1,
-                                "readings_before_json": self._last_normal_snapshot or snapshot,
-                                "readings_during_json": snapshot,
-                                "trend_history_json": list(self._recent_telemetry)[-30:],
-                                "deterministic_evidence_json": det_evidence,
-                                "simulated_evidence_json": simulated_evidence,
-                                "security_evidence_json": sec_verdict.evidence if sec_verdict.detected else None,
-                                "ai_prediction_json": ai_payload,
-                                "shap_explanation_json": shap_result,
-                                "protective_action": protective_action,
-                                "detection_latency_ms": detection_latency_ms,
-                                "stop_command_issued": stop_issued,
-                                "motor_stop_confirmed": motor_stop_confirmed,
-                                "recommended_action": recommended_action,
-                                "resolution_status": "OPEN",
-                                "resolved_at": None,
-                                "resolution_notes": None,
-                            }
-                        )
+                        inc_doc = {
+                            "incident_id": inc_id,
+                            "device_id": device_id,
+                            "timestamp": now_dt,
+                            "updated_at": now_dt,
+                            "source_mode": inc_source_mode,
+                            "category": incident_category,
+                            "probable_subtype": probable_subtype,
+                            "affected_component": affected_component,
+                            "severity": severity,
+                            "dedup_key": dedup_key,
+                            "scenario_run_id": scenario_run_id,
+                            "is_active": True,
+                            "event_count": 1,
+                            "readings_before_json": self._last_normal_snapshot or snapshot,
+                            "readings_during_json": snapshot,
+                            "trend_history_json": list(self._recent_telemetry)[-30:],
+                            "deterministic_evidence_json": det_evidence,
+                            "simulated_evidence_json": simulated_evidence,
+                            "security_evidence_json": sec_verdict.evidence if sec_verdict.detected else None,
+                            "ai_prediction_json": ai_payload,
+                            "shap_explanation_json": shap_result,
+                            "protective_action": protective_action,
+                            "detection_latency_ms": detection_latency_ms,
+                            "stop_command_issued": stop_issued,
+                            "motor_stop_confirmed": motor_stop_confirmed,
+                            "recommended_action": recommended_action,
+                            "resolution_status": "OPEN",
+                            "resolved_at": None,
+                            "resolution_notes": None,
+                        }
+                        db["incidents"].insert_one(inc_doc)
+                        report_id = self._auto_generate_incident_report(db, inc_doc)
                         active_incident_dict = {
                             "incident_id": inc_id,
                             "category": incident_category,
@@ -1036,6 +1087,7 @@ class SafetyEngine:
                             "severity": severity,
                             "event_count": 1,
                             "scenario_run_id": scenario_run_id,
+                            "report_id": report_id,
                             "is_new": True,
                         }
 

@@ -22,6 +22,7 @@ export const SimulatorPage: React.FC<SimulatorPageProps> = ({
     MECHANICAL_FAULT: {
       label: 'Mechanical Fault',
       subtypes: [
+        { id: 'overspeed_above_50', label: 'Overspeed Fault (Gradual Ramp > 50 RPM)' },
         { id: 'motor_overload', label: 'Motor Overload' },
         { id: 'motor_stall', label: 'Motor Stall' },
         { id: 'conveyor_blockage', label: 'Conveyor Blockage' },
@@ -58,11 +59,12 @@ export const SimulatorPage: React.FC<SimulatorPageProps> = ({
   );
   const [scenario, setScenario] = useState<string>('NORMAL');
   const [subtype, setSubtype] = useState<string>('nominal_run');
-  const [cmdRpm, setCmdRpm] = useState(100);
+  const [cmdRpm, setCmdRpm] = useState(35);
   const [loadFactor, setLoadFactor] = useState(1.0);
   const [ambientTemp, setAmbientTemp] = useState(30);
   const [vibMult, setVibMult] = useState(1.0);
   const [actionMsg, setActionMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const [busyAction, setBusyAction] = useState<string | null>(null);
   const [countdownMs, setCountdownMs] = useState<number>(hardwareDemo?.remaining_ms ?? 0);
 
   useEffect(() => {
@@ -94,6 +96,8 @@ export const SimulatorPage: React.FC<SimulatorPageProps> = ({
   };
 
   const hwConnected = Boolean(liveState?.hardware_connection?.connected || hardwareDemo?.hardware_connected);
+  const wifiConnected = Boolean((liveState as any)?.hardware_connection?.wifi_connected || hardwareDemo?.wifi_connected);
+  const hwReachable = hwConnected || wifiConnected;
   const opMode = (liveState?.operating_mode || liveState?.telemetry?.operating_mode || hardwareDemo?.operating_mode || 'STANDALONE').toUpperCase();
   const hwArmed = Boolean(liveState?.hardware_armed ?? hardwareDemo?.hardware_armed);
   const hwDemoActiveOrLatched =
@@ -102,6 +106,34 @@ export const SimulatorPage: React.FC<SimulatorPageProps> = ({
       hardwareDemo?.demo_state || ''
     );
   const genuineFaultActive = Boolean(liveState?.genuine_fault_active);
+  const hasActiveFaultOrIncident = Boolean(
+    liveState?.active_incident ||
+    (liveState?.operational_state && liveState.operational_state !== 'NORMAL') ||
+    liveState?.telemetry?.fault_latched
+  );
+
+  const handleQuickAction = async (action: 'NORMAL' | 'MECHANICAL_FAULT' | 'MARK_FIXED') => {
+    setBusyAction(action);
+    try {
+      if (action === 'NORMAL') {
+        setScenario('NORMAL');
+        setSubtype('nominal_run');
+      } else if (action === 'MECHANICAL_FAULT') {
+        setScenario('MECHANICAL_FAULT');
+        setSubtype('overspeed_above_50');
+      }
+      const res = await api.simulatorAction(action, mode);
+      setActionMsg({
+        ok: res.accepted !== false,
+        text: res.detail || `${action} triggered (${mode}).`,
+      });
+      onRefresh();
+    } catch (e: any) {
+      setActionMsg({ ok: false, text: e.message });
+    } finally {
+      setBusyAction(null);
+    }
+  };
 
   const handleModeSwitch = async (nextMode: 'STANDALONE' | 'WEBSITE_CONTROLLED') => {
     try {
@@ -244,8 +276,8 @@ export const SimulatorPage: React.FC<SimulatorPageProps> = ({
         <div className="scada-card p-4 bg-slate-50 dark:bg-zinc-900/70 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex flex-wrap items-center gap-2 text-xs">
-              <span className={hwConnected ? 'pill-green' : 'pill-red'}>
-                ESP32 {hwConnected ? 'CONNECTED' : 'DISCONNECTED'}
+              <span className={hwConnected ? 'pill-green' : wifiConnected ? 'pill-indigo' : 'pill-red'}>
+                {hwConnected ? 'ESP32 USB CONNECTED' : wifiConnected ? 'ESP32 WIFI CONNECTED' : 'ESP32 DISCONNECTED'}
               </span>
               <span className={opMode === 'WEBSITE_CONTROLLED' ? 'pill-indigo' : 'pill-slate'}>
                 MODE: {opMode}
@@ -343,6 +375,65 @@ export const SimulatorPage: React.FC<SimulatorPageProps> = ({
           {actionMsg.text}
         </div>
       )}
+
+      {/* One-Click Normal / Mechanical Fault (>50 RPM) / Mark Fixed Workflow */}
+      <div className="scada-card p-5 space-y-3 border-l-4 border-l-[#4F39F6]">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
+              Quick Scenario Control ({mode === 'HARDWARE_DEMO' ? 'Live ESP32 over Wi-Fi / USB' : 'Practice Simulator'})
+            </h2>
+            <p className="text-xs text-slate-500 dark:text-zinc-400 mt-0.5">
+              Normal loops smoothly at 30–40 RPM. Mechanical Fault gradually ramps past 50 RPM, logs to Problem History with a PDF Report, and Mark Fixed restores Normal operation.
+            </p>
+          </div>
+          <div className="flex items-center gap-2 text-xs font-mono">
+            <span className="pill-slate">
+              Actual: {(liveState?.telemetry?.actual_rpm ?? 0).toFixed(1)} RPM
+            </span>
+            <span className="pill-slate">
+              Target: {(liveState?.telemetry?.commanded_rpm ?? 0).toFixed(1)} RPM
+            </span>
+            <span className={liveState?.operational_state === 'NORMAL' || !liveState ? 'pill-green' : 'pill-red'}>
+              {liveState?.operational_state || 'NORMAL'}
+            </span>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2.5">
+          <button
+            onClick={() => handleQuickAction('NORMAL')}
+            disabled={busyAction !== null || (mode === 'HARDWARE_DEMO' && !hwReachable)}
+            className="px-4 py-2.5 bg-slate-900 hover:bg-slate-800 dark:bg-[#4F39F6] dark:hover:bg-[#4330D8] disabled:opacity-40 text-white text-xs font-semibold rounded-xl inline-flex items-center gap-2 shadow-sm"
+          >
+            <Play className="w-3.5 h-3.5" /> 1. Normal (30–40 RPM)
+          </button>
+
+          <button
+            onClick={() => handleQuickAction('MECHANICAL_FAULT')}
+            disabled={busyAction !== null || (mode === 'HARDWARE_DEMO' && !hwReachable)}
+            className="px-4 py-2.5 bg-amber-600 hover:bg-amber-500 disabled:opacity-40 text-white text-xs font-semibold rounded-xl inline-flex items-center gap-2 shadow-sm"
+          >
+            <ShieldAlert className="w-3.5 h-3.5" /> 2. Mechanical Fault (Ramp &gt; 50 RPM)
+          </button>
+
+          <button
+            onClick={() => handleQuickAction('MARK_FIXED')}
+            disabled={busyAction !== null || (!hasActiveFaultOrIncident && !simStatus?.params?.fault_latched)}
+            className="px-4 py-2.5 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white text-xs font-semibold rounded-xl inline-flex items-center gap-2 shadow-sm"
+          >
+            <CheckCircle2 className="w-3.5 h-3.5" /> Mark Fixed (Back to Normal)
+          </button>
+        </div>
+
+        {liveState?.active_incident && (
+          <div className="text-xs px-3 py-2 rounded-lg bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-700/50 text-rose-900 dark:text-rose-200 flex flex-wrap items-center justify-between gap-2">
+            <span>
+              <strong>Active Incident:</strong> {liveState.active_incident.incident_id} — {liveState.active_incident.category}: {liveState.active_incident.probable_subtype} (Added to Problem History &amp; PDF Report generated)
+            </span>
+          </div>
+        )}
+      </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
         <div className="scada-card p-5 space-y-4">

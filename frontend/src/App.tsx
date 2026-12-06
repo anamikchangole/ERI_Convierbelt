@@ -125,11 +125,15 @@ function AuthenticatedDashboard({
 
   const handleResolveBannerIncident = async () => {
     if (!persistentWarning?.incidentId) return;
-    await api.resolveIncident(
-      persistentWarning.incidentId,
-      'RESOLVED',
-      'Resolved by operator via persistent alert banner.'
-    );
+    if (hardwareDemo?.mode === 'HARDWARE_DEMO') {
+      await api.resolveIncident(
+        persistentWarning.incidentId,
+        'RESOLVED',
+        'Resolved by operator via persistent alert banner.'
+      );
+    } else {
+      await api.simulatorAction('MARK_FIXED', simActive ? 'SIMULATION' : 'HARDWARE_DEMO');
+    }
     refreshState();
   };
 
@@ -188,7 +192,7 @@ function AuthenticatedDashboard({
                   onClick={handleResolveBannerIncident}
                   className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-full font-semibold"
                 >
-                  Resolve Incident
+                  Mark Fixed
                 </button>
               )}
             </div>

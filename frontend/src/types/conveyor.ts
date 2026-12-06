@@ -103,6 +103,8 @@ export interface HardwareDemoStatus {
   simulated_evidence: Record<string, any> | null;
   rejected_command: Record<string, any> | null;
   hardware_connected: boolean;
+  wifi_connected?: boolean;
+  wifi_scenario?: string;
   heartbeat_fresh: boolean;
   hardware_armed: boolean;
   operating_mode?: string;

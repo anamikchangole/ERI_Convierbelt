@@ -18,6 +18,7 @@ SCENARIO_CATALOG = {
     "MECHANICAL_FAULT": {
         "label": "Mechanical Fault",
         "subtypes": [
+            {"id": "overspeed_above_50", "label": "Overspeed Fault (Gradual Ramp > 50 RPM)"},
             {"id": "motor_overload", "label": "Motor Overload"},
             {"id": "motor_stall", "label": "Motor Stall"},
             {"id": "conveyor_blockage", "label": "Conveyor Blockage"},
@@ -71,6 +72,9 @@ class SimulationEngine:
         self._sequence: int = 1000
         self._start_time: float = time.time()
         self._current_temp: float = 31.0
+        self._sim_ramp_rpm: float = 35.0
+        self._cycle_rpm: float = 35.0
+        self._cycle_up: bool = True
         self._thread: Optional[threading.Thread] = None
         self._stop_event = threading.Event()
         self._lock = threading.Lock()
@@ -86,6 +90,9 @@ class SimulationEngine:
             self._motor_running = self.subtype != "idle_stopped"
             self.params["fault_latched"] = False
             self._current_temp = float(self.params.get("ambient_temp_c", 30.0)) + 1.0
+            self._sim_ramp_rpm = min(max(float(self.params.get("commanded_rpm", 35.0)), 30.0), 42.0)
+            self._cycle_rpm = 35.0
+            self._cycle_up = True
             if not self.active:
                 self.active = True
                 self._stop_event.clear()
@@ -118,7 +125,21 @@ class SimulationEngine:
             elif self.scenario == "NORMAL" and self.subtype == "nominal_run":
                 self._motor_running = True
                 self.params["fault_latched"] = False
+                self._cycle_rpm = 35.0
+                self._cycle_up = True
+            elif self.scenario == "MECHANICAL_FAULT":
+                self.params["fault_latched"] = False
+                self._motor_running = True
+                self._sim_ramp_rpm = min(max(float(self.params.get("commanded_rpm", 35.0)), 30.0), 42.0)
         return self.get_status()
+
+    def mark_fixed(self) -> Dict[str, Any]:
+        """Clear latched fault and return simulated conveyor to smooth 30-40 RPM Normal Operation."""
+        return self.start(
+            scenario="NORMAL",
+            subtype="nominal_run",
+            params={"commanded_rpm": 35.0, "fault_latched": False},
+        )
 
     def reset_fault(self) -> Dict[str, Any]:
         with self._lock:
@@ -173,6 +194,9 @@ class SimulationEngine:
             cyber_trigger: Optional[str] = None
             hb_age_ms = 220
 
+            genuine_fault = False
+            fault_reason = "NONE"
+
             if not self._motor_running and self.scenario == "NORMAL":
                 act_rpm = 0.0
                 self._current_temp = max(ambient, self._current_temp - 0.08)
@@ -180,7 +204,17 @@ class SimulationEngine:
                 ax, ay, az = random.uniform(-0.02, 0.02), random.uniform(-0.02, 0.02), 9.81
                 motor_status = "STOPPED"
             else:
-                # Baseline running physics
+                # Baseline running physics; default nominal run smoothly cycles 30 <-> 40 RPM when <= 45 RPM
+                if self.scenario == "NORMAL" and cmd_rpm <= 45.0:
+                    if self._cycle_up:
+                        self._cycle_rpm = min(40.0, self._cycle_rpm + 1.0)
+                        if self._cycle_rpm >= 40.0:
+                            self._cycle_up = False
+                    else:
+                        self._cycle_rpm = max(30.0, self._cycle_rpm - 1.0)
+                        if self._cycle_rpm <= 30.0:
+                            self._cycle_up = True
+                    cmd_rpm = self._cycle_rpm
                 act_rpm = cmd_rpm * random.uniform(0.97, 0.995)
                 self._current_temp = min(42.0, self._current_temp + 0.03)
                 vib = (0.06 + 0.0005 * act_rpm) * vib_mult + random.uniform(0.0, 0.02)
@@ -190,7 +224,17 @@ class SimulationEngine:
                 motor_status = "RUNNING"
 
                 if self.scenario == "MECHANICAL_FAULT":
-                    if self.subtype == "motor_overload":
+                    if self.subtype == "overspeed_above_50" and not self.params.get("fault_latched"):
+                        self._sim_ramp_rpm = round(self._sim_ramp_rpm + 3.0, 1)
+                        cmd_rpm = self._sim_ramp_rpm
+                        act_rpm = round(self._sim_ramp_rpm + random.uniform(0.0, 0.4), 1)
+                        if act_rpm > 50.0:
+                            vib = (0.58 + 0.005 * (act_rpm - 50.0)) * vib_mult
+                            genuine_fault = True
+                            fault_reason = "OVERSPEED - RPM ABOVE 50"
+                            self.params["fault_latched"] = True
+                            motor_status = "FAULT_LATCHED"
+                    elif self.subtype == "motor_overload":
                         act_rpm = cmd_rpm * random.uniform(0.55, 0.68)
                         vib = 0.68 * vib_mult + random.uniform(0.0, 0.08)
                         self._current_temp = min(58.0, self._current_temp + 0.25)
@@ -246,11 +290,15 @@ class SimulationEngine:
                     elif self.subtype == "heartbeat_loss":
                         hb_age_ms = 6800
 
-            # Auto-stop simulated motor when latched
-            if self.params.get("fault_latched"):
+            # Auto-stop simulated motor when latched (preserve overspeed reading on trip frame)
+            if self.params.get("fault_latched") and not genuine_fault:
                 act_rpm = 0.0
                 cmd_rpm = 0.0
+                vib = 0.02
                 motor_status = "FAULT_LATCHED"
+                if self.subtype == "overspeed_above_50":
+                    genuine_fault = True
+                    fault_reason = "OVERSPEED - RPM ABOVE 50"
 
             if self.scenario != "SENSOR_FAULT" or self.subtype != "ds18b20_disconnected":
                 temp1_val = self._current_temp
@@ -281,6 +329,8 @@ class SimulationEngine:
                 "system_state": "FAULT_LATCHED" if motor_status == "FAULT_LATCHED" else ("NORMAL_RUNNING" if motor_status == "RUNNING" else "STOPPED"),
                 "sensor_health": sh,
                 "fault_latched": bool(self.params.get("fault_latched", False)),
+                "genuine_fault_active": genuine_fault,
+                "fault_reason": fault_reason,
                 "heartbeat_age_ms": hb_age_ms,
             }
             return {"telemetry": telemetry, "cyber_trigger": cyber_trigger}
@@ -289,10 +339,13 @@ class SimulationEngine:
         while not self._stop_event.is_set() and self.active:
             step_data = self.step_once()
             self.on_telemetry(step_data["telemetry"], step_data["cyber_trigger"])
-            # Latch simulation motor after critical fault triggers
+            # Latch simulation motor immediately for instant faults, or once overspeed > 50 trips
             if self.scenario in ("MECHANICAL_FAULT", "SENSOR_FAULT", "CYBERATTACK") and self.subtype not in ("idle_stopped",):
                 with self._lock:
-                    if self.scenario != "NORMAL":
+                    if self.subtype == "overspeed_above_50":
+                        if self.params.get("fault_latched"):
+                            self._motor_running = False
+                    elif self.scenario != "NORMAL":
                         self.params["fault_latched"] = True
                         self._motor_running = False
             time.sleep(0.5)

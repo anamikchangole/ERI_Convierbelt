@@ -2,6 +2,7 @@ import asyncio
 import csv
 import io
 import threading
+import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -106,6 +107,11 @@ class LabelObservationRequest(BaseModel):
     reading_id: int
     label: str
     run_id: Optional[str] = None
+
+
+class SimulatorActionRequest(BaseModel):
+    action: str  # NORMAL | MECHANICAL_FAULT | MARK_FIXED
+    mode: str = "SIMULATION"  # SIMULATION | HARDWARE_DEMO
 
 
 class TelemetryIngestRequest(BaseModel):
@@ -234,6 +240,83 @@ class RuntimeContainer:
         self.simulator = SimulationEngine(on_telemetry=self._handle_sim_telemetry)
         self.mqtt_transport = MqttTlsTransport(on_telemetry=self._handle_hardware_telemetry)
         self._cmd_seq_counter = 0
+        self._wifi_lock = threading.Lock()
+        self.last_wifi_telemetry_at: Optional[float] = None
+        self.last_wifi_device_id: str = settings.device_id
+        self.wifi_scenario: str = "NORMAL"
+        self.wifi_pending_command: Optional[Dict[str, Any]] = None
+        self.wifi_last_cmd_ack: Optional[Dict[str, Any]] = None
+
+    def record_wifi_heartbeat(
+        self,
+        device_id: str,
+        ack_cmd_id: Optional[str] = None,
+        ack_status: Optional[str] = None,
+        ack_detail: Optional[str] = None,
+    ) -> None:
+        with self._wifi_lock:
+            self.last_wifi_telemetry_at = time.monotonic()
+            self.last_wifi_device_id = device_id or settings.device_id
+            if ack_cmd_id and self.wifi_pending_command and self.wifi_pending_command.get("cmd_id") == ack_cmd_id:
+                self.wifi_last_cmd_ack = {
+                    "cmd_id": ack_cmd_id,
+                    "cmd": self.wifi_pending_command.get("cmd"),
+                    "status": ack_status or "APPLIED",
+                    "detail": ack_detail or "Acknowledged over Wi-Fi",
+                    "timestamp": utcnow().isoformat(),
+                }
+                self.wifi_pending_command = None
+
+    def is_wifi_connected(self, max_age_sec: float = 30.0) -> bool:
+        with self._wifi_lock:
+            if self.last_wifi_telemetry_at is None:
+                return False
+            return (time.monotonic() - self.last_wifi_telemetry_at) <= max_age_sec
+
+    def enqueue_wifi_command(
+        self,
+        cmd: str,
+        params: Optional[Dict[str, Any]] = None,
+        scenario: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        with self._wifi_lock:
+            cmd_obj = {
+                "cmd_id": f"WCMD-{uuid.uuid4().hex[:8].upper()}",
+                "cmd": cmd,
+                "params": params or {},
+                "created_at": utcnow().isoformat(),
+            }
+            self.wifi_pending_command = cmd_obj
+            if scenario:
+                self.wifi_scenario = scenario
+            return dict(cmd_obj)
+
+    def peek_wifi_command(self, device_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        with self._wifi_lock:
+            if not self.wifi_pending_command:
+                return None
+            if device_id and self.last_wifi_device_id and device_id != self.last_wifi_device_id:
+                return None
+            return dict(self.wifi_pending_command)
+
+    def ack_wifi_command(
+        self,
+        cmd_id: Optional[str],
+        status: str = "APPLIED",
+        detail: str = "Acknowledged via command poll",
+    ) -> None:
+        if not cmd_id:
+            return
+        with self._wifi_lock:
+            if self.wifi_pending_command and self.wifi_pending_command.get("cmd_id") == cmd_id:
+                self.wifi_last_cmd_ack = {
+                    "cmd_id": cmd_id,
+                    "cmd": self.wifi_pending_command.get("cmd"),
+                    "status": status,
+                    "detail": detail,
+                    "timestamp": utcnow().isoformat(),
+                }
+                self.wifi_pending_command = None
 
     def next_seq(self) -> int:
         self._cmd_seq_counter += 1
@@ -386,16 +469,28 @@ def health_check(db: Database = Depends(get_db)):
 @router.get("/state")
 def get_live_state(db: Database = Depends(get_db)):
     state = dict(runtime.safety_engine.sync_from_db(db) or {})
-    hw_demo_status = runtime.hardware_demo.get_status()
-    last_ack = runtime.hardware_demo.last_ack or runtime.serial_manager.last_ack
+    wifi_conn = runtime.is_wifi_connected()
+    hw_status = {
+        **runtime.serial_manager.get_status(),
+        "wifi_connected": wifi_conn,
+        "wifi_scenario": runtime.wifi_scenario,
+        "wifi_last_ack": runtime.wifi_last_cmd_ack,
+    }
+    hw_demo_status = {
+        **runtime.hardware_demo.get_status(),
+        "wifi_connected": wifi_conn,
+        "wifi_scenario": runtime.wifi_scenario,
+    }
+    last_ack = runtime.wifi_last_cmd_ack or runtime.hardware_demo.last_ack or runtime.serial_manager.last_ack
     if state:
         state["hardware_demo"] = hw_demo_status
+        state["hardware_connection"] = hw_status
         state["command_acknowledgement"] = last_ack
     total_incidents = db["incidents"].count_documents({})
     open_incidents = db["incidents"].count_documents({"resolution_status": "OPEN"})
     return {
         "live": state,
-        "hardware": runtime.serial_manager.get_status(),
+        "hardware": hw_status,
         "hardware_demo": hw_demo_status,
         "command_acknowledgement": last_ack,
         "simulation": runtime.simulator.get_status(),
@@ -899,6 +994,12 @@ def ingest_telemetry(req: TelemetryIngestRequest):
     }
     demo_ctx = None
     if req.source_mode == "HARDWARE":
+        runtime.record_wifi_heartbeat(
+            req.device_id,
+            ack_cmd_id=req.last_ack_cmd_id,
+            ack_status=req.last_ack_status,
+            ack_detail=req.last_ack_detail,
+        )
         try:
             with db_session() as db:
                 runtime.hardware_demo.on_hardware_telemetry(payload, db=db)
@@ -914,10 +1015,37 @@ def ingest_telemetry(req: TelemetryIngestRequest):
             state["active_incident"]["incident_id"], demo_ctx.get("scenario_run_id")
         )
     if req.source_mode == "HARDWARE":
-        state["hardware_demo"] = runtime.hardware_demo.get_status()
-        state["command_acknowledgement"] = runtime.hardware_demo.last_ack or runtime.serial_manager.last_ack
+        state["hardware_demo"] = {
+            **runtime.hardware_demo.get_status(),
+            "wifi_connected": runtime.is_wifi_connected(),
+            "wifi_scenario": runtime.wifi_scenario,
+        }
+        state["command_acknowledgement"] = runtime.wifi_last_cmd_ack or runtime.hardware_demo.last_ack or runtime.serial_manager.last_ack
+        state["pending_command"] = runtime.peek_wifi_command(req.device_id)
     runtime.ws_hub.broadcast_threadsafe(state)
     return state
+
+
+@router.get("/device/command")
+def poll_device_command(
+    device_id: str = Query(default=settings.device_id),
+    ack_cmd_id: Optional[str] = Query(default=None),
+    ack_status: Optional[str] = Query(default=None),
+):
+    """Lightweight Wi-Fi command poll endpoint for the ESP32."""
+    runtime.record_wifi_heartbeat(
+        device_id,
+        ack_cmd_id=ack_cmd_id,
+        ack_status=ack_status,
+    )
+    pending = runtime.peek_wifi_command(device_id)
+    return {
+        "device_id": device_id,
+        "command": pending["cmd"] if pending else None,
+        "cmd_id": pending["cmd_id"] if pending else None,
+        "params": pending.get("params", {}) if pending else {},
+        "wifi_scenario": runtime.wifi_scenario,
+    }
 
 
 @router.get("/telemetry/history")
@@ -1196,7 +1324,7 @@ def resolve_incident(incident_id: str, req: IncidentResolveRequest, db: Database
             latest_state=runtime.safety_engine.latest_state or None,
             db=db,
         )
-        if demo_recovery.get("recovered") and runtime.safety_engine.latest_state:
+        if runtime.safety_engine.latest_state and (demo_recovery.get("recovered") or not db["incidents"].find_one({"is_active": True})):
             st = runtime.safety_engine.latest_state
             st["operational_state"] = "NORMAL"
             st["system_state"] = "READY"
@@ -1204,9 +1332,10 @@ def resolve_incident(incident_id: str, req: IncidentResolveRequest, db: Database
             st["scenario_active"] = False
             st["scenario_name"] = None
             st["simulated_evidence"] = None
+            st["genuine_fault_active"] = False
             st["indicators"] = {"green_run": False, "red_stop": True, "yellow_alert": False, "buzzer": False}
             st["hardware_demo"] = runtime.hardware_demo.get_status()
-            st["command_acknowledgement"] = runtime.hardware_demo.last_ack
+            st["command_acknowledgement"] = runtime.wifi_last_cmd_ack or runtime.hardware_demo.last_ack
             if isinstance(st.get("telemetry"), dict):
                 st["telemetry"]["fault_latched"] = False
                 st["telemetry"]["system_state"] = "READY"
@@ -1477,7 +1606,160 @@ def update_calibration(req: CalibrationUpdateRequest, db: Database = Depends(get
 def simulation_status():
     return {
         **runtime.simulator.get_status(),
-        "hardware_demo": runtime.hardware_demo.get_status(),
+        "hardware_demo": {
+            **runtime.hardware_demo.get_status(),
+            "wifi_connected": runtime.is_wifi_connected(),
+            "wifi_scenario": runtime.wifi_scenario,
+        },
+    }
+
+
+@router.post("/simulator/action")
+def simulator_quick_action(req: SimulatorActionRequest, db: Database = Depends(get_db)):
+    """Unified 1-click flow for Normal (30-40 RPM), Mechanical Fault (>50 RPM ramp + incident/report),
+    and Mark Fixed (resolve open incidents + return hardware/simulator to Normal).
+    Works seamlessly across Practice Simulator (SIMULATION) and Wi-Fi / USB Live ESP32 (HARDWARE_DEMO).
+    """
+    action = (req.action or "").strip().upper()
+    mode = (req.mode or "SIMULATION").strip().upper()
+    if action not in ("NORMAL", "MECHANICAL_FAULT", "MARK_FIXED"):
+        raise HTTPException(status_code=422, detail=f"Unsupported action '{req.action}'")
+
+    wifi_cmd = None
+    if action == "NORMAL":
+        if mode == "HARDWARE_DEMO":
+            if runtime.simulator.active:
+                runtime.simulator.stop()
+            if runtime.serial_manager.is_connected:
+                res = runtime.hardware_demo.start_demo(
+                    scenario="NORMAL",
+                    subtype="nominal_run",
+                    target_rpm=40.0,
+                    latest_state=runtime.safety_engine.latest_state or None,
+                    db=db,
+                    arm_hardware=True,
+                )
+                return {**res, "action": action, "mode": mode}
+            wifi_cmd = runtime.enqueue_wifi_command("SET_NORMAL", {"min_rpm": 30, "max_rpm": 40}, scenario="NORMAL")
+            return {
+                "accepted": True,
+                "action": action,
+                "mode": mode,
+                "wifi_command": wifi_cmd,
+                "detail": "Sent Normal Operation (30–40 RPM cycle) command to ESP32 over Wi-Fi.",
+            }
+        sim_st = runtime.simulator.start("NORMAL", "nominal_run", {"commanded_rpm": 35.0, "fault_latched": False})
+        return {"accepted": True, "action": action, "mode": mode, "simulation": sim_st, "detail": "Simulator started in Normal Operation (30–40 RPM cycle)."}
+
+    if action == "MECHANICAL_FAULT":
+        if mode == "HARDWARE_DEMO":
+            if runtime.simulator.active:
+                runtime.simulator.stop()
+            if runtime.serial_manager.is_connected:
+                res = runtime.hardware_demo.start_demo(
+                    scenario="MECHANICAL_FAULT",
+                    subtype="overspeed_above_50",
+                    target_rpm=55.0,
+                    latest_state=runtime.safety_engine.latest_state or None,
+                    db=db,
+                    arm_hardware=True,
+                )
+                return {**res, "action": action, "mode": mode}
+            wifi_cmd = runtime.enqueue_wifi_command("TRIGGER_MECH_FAULT", {"overspeed_limit": 50}, scenario="MECHANICAL_FAULT")
+            return {
+                "accepted": True,
+                "action": action,
+                "mode": mode,
+                "wifi_command": wifi_cmd,
+                "detail": "Sent Mechanical Fault test command to ESP32 over Wi-Fi: motor will gradually ramp past 50 RPM, trip overspeed protection, and log an incident + PDF report.",
+            }
+        sim_st = runtime.simulator.start("MECHANICAL_FAULT", "overspeed_above_50", {"commanded_rpm": 35.0, "fault_latched": False})
+        return {
+            "accepted": True,
+            "action": action,
+            "mode": mode,
+            "simulation": sim_st,
+            "detail": "Simulator started Mechanical Fault: RPM will gradually ramp past 50 RPM to trigger overspeed detection, Problem History entry, and PDF report.",
+        }
+
+    # MARK_FIXED: resolve all open/active incidents, clear latches, and return hardware/simulator to Normal
+    now = utcnow()
+    open_docs = list(db["incidents"].find({"$or": [{"is_active": True}, {"resolution_status": "OPEN"}]}))
+    resolved_ids: List[str] = []
+    for doc in open_docs:
+        inc_id = doc.get("incident_id")
+        if inc_id:
+            resolved_ids.append(inc_id)
+    if resolved_ids:
+        db["incidents"].update_many(
+            {"incident_id": {"$in": resolved_ids}},
+            {
+                "$set": {
+                    "resolution_status": "RESOLVED",
+                    "is_active": False,
+                    "resolved_at": now,
+                    "updated_at": now,
+                    "resolution_notes": "Marked fixed by operator.",
+                }
+            },
+        )
+        for inc_id in resolved_ids:
+            runtime.hardware_demo.mark_incident_resolved(
+                incident_id=inc_id,
+                latest_state=runtime.safety_engine.latest_state or None,
+                db=db,
+            )
+
+    if runtime.hardware_demo.mode == "HARDWARE_DEMO" and runtime.hardware_demo.active:
+        runtime.hardware_demo.stop_demo(
+            latest_state=runtime.safety_engine.latest_state or None,
+            db=db,
+        )
+
+    sim_st = None
+    if mode == "SIMULATION" or runtime.simulator.active:
+        sim_st = runtime.simulator.mark_fixed()
+        step_data = runtime.simulator.step_once()
+        runtime.safety_engine.process_telemetry(
+            step_data["telemetry"], source_mode="SIMULATION", simulated_attack=step_data["cyber_trigger"]
+        )
+
+    if mode == "HARDWARE_DEMO" or runtime.is_wifi_connected():
+        wifi_cmd = runtime.enqueue_wifi_command("MARK_FIXED", {"min_rpm": 30, "max_rpm": 40}, scenario="NORMAL")
+        if runtime.serial_manager.is_connected:
+            runtime.motor_controller.validate_and_execute(cmd="RESET_FAULT", params={})
+
+    runtime.safety_engine.mechanical_diag.reset()
+    runtime.safety_engine.sensor_monitor.reset()
+    if runtime.safety_engine.latest_state:
+        st = runtime.safety_engine.latest_state
+        st["operational_state"] = "NORMAL"
+        st["system_state"] = "NORMAL_RUNNING" if (sim_st or wifi_cmd) else "READY"
+        st["active_incident"] = None
+        st["scenario_active"] = False
+        st["scenario_name"] = None
+        st["simulated_evidence"] = None
+        st["genuine_fault_active"] = False
+        st["indicators"] = {"green_run": True, "red_stop": False, "yellow_alert": False, "buzzer": False}
+        st["hardware_demo"] = {
+            **runtime.hardware_demo.get_status(),
+            "wifi_connected": runtime.is_wifi_connected(),
+            "wifi_scenario": runtime.wifi_scenario,
+        }
+        if isinstance(st.get("telemetry"), dict):
+            st["telemetry"]["fault_latched"] = False
+            st["telemetry"]["motor_status"] = "RUNNING"
+            st["telemetry"]["system_state"] = "NORMAL_RUNNING"
+        runtime.ws_hub.broadcast_threadsafe(st)
+
+    return {
+        "accepted": True,
+        "action": "MARK_FIXED",
+        "mode": mode,
+        "resolved_incidents": resolved_ids,
+        "wifi_command": wifi_cmd,
+        "simulation": sim_st,
+        "detail": f"Resolved {len(resolved_ids)} incident(s) and restored Normal Operation (30–40 RPM).",
     }
 
 

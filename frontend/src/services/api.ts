@@ -224,4 +224,9 @@ export const api = {
       body: mode ? JSON.stringify({ mode }) : undefined,
     }),
   stepSim: () => request<any>('/simulation/step', { method: 'POST' }),
+  simulatorAction: (action: 'NORMAL' | 'MECHANICAL_FAULT' | 'MARK_FIXED', mode: 'SIMULATION' | 'HARDWARE_DEMO' = 'SIMULATION') =>
+    request<any>('/simulator/action', {
+      method: 'POST',
+      body: JSON.stringify({ action, mode }),
+    }),
 };

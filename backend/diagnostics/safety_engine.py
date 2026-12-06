@@ -48,6 +48,8 @@ class SafetyEngine:
         self._sample_counter: int = 0
         self._last_synced_doc_key: Optional[str] = None
         self._hall_verified_in_session: bool = False
+        self.last_startup_diagnostic: Optional[Dict[str, Any]] = None
+        self.last_output_diagnostic: Optional[Dict[str, Any]] = None
         self.latest_state: Dict[str, Any] = {}
 
     def reload_models(self) -> None:
@@ -66,6 +68,8 @@ class SafetyEngine:
         self._sample_counter = 0
         self._last_synced_doc_key = None
         self._hall_verified_in_session = False
+        self.last_startup_diagnostic = None
+        self.last_output_diagnostic = None
         self.latest_state = {}
 
     @staticmethod
@@ -144,7 +148,6 @@ class SafetyEngine:
             "operating_mode": latest_doc.get("operating_mode") or self.motor_controller.last_known_operating_mode,
             "standalone_enabled": bool(latest_doc.get("standalone_enabled", False)),
             "standalone_target_rpm": latest_doc.get("standalone_target_rpm"),
-            "local_enable_pin": latest_doc.get("local_enable_pin", 0),
             "motor_status": motor_status,
             "system_state": str(latest_doc.get("system_state") or ("RUNNING" if motor_status == "RUNNING" else "STOPPED")),
             "fault_latched": bool(latest_doc.get("fault_latched", False)),
@@ -276,22 +279,34 @@ class SafetyEngine:
                 "operating_mode": str(telemetry.get("operating_mode") or self.motor_controller.last_known_operating_mode),
                 "standalone_enabled": bool(telemetry.get("standalone_enabled", self.motor_controller.last_known_standalone_enabled)),
                 "standalone_target_rpm": float(telemetry.get("standalone_target_rpm") or 120.0),
-                "local_enable_pin": int(telemetry.get("local_enable_pin") or 0),
                 "hardware_armed": self.motor_controller.last_known_armed,
                 "motor_start_requested": bool(telemetry.get("motor_start_requested", False)),
                 "motor_start_accepted": bool(telemetry.get("motor_start_accepted", False)),
                 "pwm_initialized": telemetry.get("pwm_initialized", True),
+                "drive_output_mode": str(telemetry.get("drive_output_mode") or "STOPPED"),
+                "ledc_actual_freq_hz": int(telemetry.get("ledc_actual_freq_hz", 0) or 0),
+                "ledc_read_duty_raw": int(telemetry.get("ledc_read_duty_raw", 0) or 0),
+                "lpwm_state": bool(telemetry.get("lpwm_state", False)),
+                "diag_active": bool(telemetry.get("diag_active", False)),
                 "target_rpm": float(telemetry.get("commanded_rpm", 0.0) or 0.0),
                 "calculated_pwm_duty": int(telemetry.get("calculated_pwm_duty", telemetry.get("pwm_duty", 0)) or 0),
                 "applied_pwm_duty": int(telemetry.get("applied_pwm_duty", telemetry.get("pwm_duty", 0)) or 0),
                 "r_en_state": bool(telemetry.get("r_en_state", str(telemetry.get("motor_status", "STOPPED")) == "RUNNING")),
                 "l_en_state": bool(telemetry.get("l_en_state", str(telemetry.get("motor_status", "STOPPED")) == "RUNNING")),
                 "hall_pulse_count": int(telemetry.get("hall_pulse_count", 0) or 0),
+                "hall_pin_state": bool(telemetry.get("hall_pin_state", False)),
+                "hall_last_pulse_age_ms": int(telemetry.get("hall_last_pulse_age_ms", 0) or 0),
+                "last_run_hall_delta": int(telemetry.get("last_run_hall_delta", 0) or 0),
+                "last_run_max_rpm": float(telemetry.get("last_run_max_rpm", 0.0) or 0.0),
+                "last_run_peak_vib": float(telemetry.get("last_run_peak_vib", 0.0) or 0.0),
+                "last_diag_conclusion": str(telemetry.get("last_diag_conclusion") or "NONE"),
                 "actual_rpm": float(telemetry.get("actual_rpm", 0.0) or 0.0),
                 "last_ack_cmd_id": telemetry.get("last_ack_cmd_id"),
                 "last_ack_status": telemetry.get("last_ack_status"),
                 "last_ack_detail": telemetry.get("last_ack_detail") or (self.motor_controller.last_ack or {}).get("detail"),
                 "motor_shutdown_reason": telemetry.get("motor_shutdown_reason") or telemetry.get("fault_reason") or "NONE",
+                "last_startup_diagnostic": self.last_startup_diagnostic,
+                "last_output_diagnostic": self.last_output_diagnostic,
             },
             "stop_confirmation": {
                 "stop_command_issued": False,
@@ -583,11 +598,38 @@ class SafetyEngine:
                 )
 
         if genuine_fault_active and operational_state == "NORMAL":
-            operational_state = "MECHANICAL_FAULT"
-            incident_category = "Mechanical Fault"
-            probable_subtype = str(telemetry.get("fault_reason") or "Hardware Safety Interlock Fault")
-            affected_component = "Hardware Protection Supervisor"
-            severity = "CRITICAL"
+            reason_raw = str(telemetry.get("fault_reason") or "Hardware Safety Interlock Fault")
+            reason_u = reason_raw.upper()
+            if "ZERO_HALL_FEEDBACK_OR_NON_ROTATION" in reason_u:
+                operational_state = "SENSOR_FAULT"
+                incident_category = "Sensor / Drive Unconfirmed"
+                probable_subtype = "Zero Hall Feedback or Motor Driver Non-Rotation"
+                affected_component = "BTS7960 Drive (GPIO25/26/27/14) & A3144 (GPIO32)"
+                severity = "HIGH"
+                recommended_action = (
+                    "Run bounded Digital vs PWM output diagnostic (2.5s) and verify BTS7960 R_EN/L_EN wiring, motor supply, and A3144 Hall magnet gap."
+                )
+            elif "HALL_FEEDBACK_MISSING_MOTOR_ACTIVE" in reason_u:
+                operational_state = "SENSOR_FAULT"
+                incident_category = "Sensor Fault"
+                probable_subtype = "A3144 Hall Feedback Missing During Active Motion"
+                affected_component = "A3144 Hall Sensor (GPIO32)"
+                severity = "HIGH"
+                recommended_action = (
+                    "MPU6500 detected active motor motion while A3144 reported 0 pulses. Inspect GPIO32 signal, 10k pull-up, and magnet alignment."
+                )
+            elif "SENSOR_FAILURE" in reason_u or "CONFIG" in reason_u or "MPU6500_UNEXPECTED_RESET" in reason_u or "PWM_" in reason_u:
+                operational_state = "SENSOR_FAULT"
+                incident_category = "Sensor Fault"
+                probable_subtype = reason_raw
+                affected_component = "Hardware Sensor / Driver Subsystem"
+                severity = "HIGH"
+            else:
+                operational_state = "MECHANICAL_FAULT"
+                incident_category = "Mechanical Fault"
+                probable_subtype = reason_raw
+                affected_component = "Hardware Protection Supervisor"
+                severity = "CRITICAL"
             requires_shutdown = True
 
         # Layer 7: Automatic protective action (STRICT SEPARATION: only send serial command in HARDWARE mode!)
@@ -702,7 +744,8 @@ class SafetyEngine:
                     "operating_mode": str(telemetry.get("operating_mode") or self.motor_controller.last_known_operating_mode),
                     "standalone_enabled": bool(telemetry.get("standalone_enabled", False)),
                     "standalone_target_rpm": telemetry.get("standalone_target_rpm"),
-                    "local_enable_pin": int(telemetry.get("local_enable_pin") or 0),
+                    "drive_output_mode": telemetry.get("drive_output_mode"),
+                    "ledc_actual_freq_hz": telemetry.get("ledc_actual_freq_hz"),
                     "motor_status": str(telemetry.get("motor_status", "STOPPED")),
                     "system_state": str(telemetry.get("system_state") or "STOPPED"),
                     "fault_latched": bool(telemetry.get("fault_latched", False)),
@@ -1013,22 +1056,34 @@ class SafetyEngine:
                 "operating_mode": str(telemetry.get("operating_mode") or self.motor_controller.last_known_operating_mode),
                 "standalone_enabled": bool(telemetry.get("standalone_enabled", self.motor_controller.last_known_standalone_enabled)),
                 "standalone_target_rpm": float(telemetry.get("standalone_target_rpm") or 120.0),
-                "local_enable_pin": int(telemetry.get("local_enable_pin") or 0),
                 "hardware_armed": self.motor_controller.last_known_armed,
                 "motor_start_requested": bool(telemetry.get("motor_start_requested", False)),
                 "motor_start_accepted": bool(telemetry.get("motor_start_accepted", False)),
                 "pwm_initialized": telemetry.get("pwm_initialized", True),
+                "drive_output_mode": str(telemetry.get("drive_output_mode") or "STOPPED"),
+                "ledc_actual_freq_hz": int(telemetry.get("ledc_actual_freq_hz", 0) or 0),
+                "ledc_read_duty_raw": int(telemetry.get("ledc_read_duty_raw", 0) or 0),
+                "lpwm_state": bool(telemetry.get("lpwm_state", False)),
+                "diag_active": bool(telemetry.get("diag_active", False)),
                 "target_rpm": float(telemetry.get("commanded_rpm", 0.0) or 0.0),
                 "calculated_pwm_duty": int(telemetry.get("calculated_pwm_duty", telemetry.get("pwm_duty", 0)) or 0),
                 "applied_pwm_duty": int(telemetry.get("applied_pwm_duty", telemetry.get("pwm_duty", 0)) or 0),
                 "r_en_state": bool(telemetry.get("r_en_state", str(telemetry.get("motor_status", "STOPPED")) == "RUNNING")),
                 "l_en_state": bool(telemetry.get("l_en_state", str(telemetry.get("motor_status", "STOPPED")) == "RUNNING")),
                 "hall_pulse_count": int(telemetry.get("hall_pulse_count", 0) or 0),
+                "hall_pin_state": bool(telemetry.get("hall_pin_state", False)),
+                "hall_last_pulse_age_ms": int(telemetry.get("hall_last_pulse_age_ms", 0) or 0),
+                "last_run_hall_delta": int(telemetry.get("last_run_hall_delta", 0) or 0),
+                "last_run_max_rpm": float(telemetry.get("last_run_max_rpm", 0.0) or 0.0),
+                "last_run_peak_vib": float(telemetry.get("last_run_peak_vib", 0.0) or 0.0),
+                "last_diag_conclusion": str(telemetry.get("last_diag_conclusion") or "NONE"),
                 "actual_rpm": float(telemetry.get("actual_rpm", 0.0) or 0.0),
                 "last_ack_cmd_id": telemetry.get("last_ack_cmd_id"),
                 "last_ack_status": telemetry.get("last_ack_status"),
                 "last_ack_detail": telemetry.get("last_ack_detail") or (self.motor_controller.last_ack or {}).get("detail"),
                 "motor_shutdown_reason": telemetry.get("motor_shutdown_reason") or telemetry.get("fault_reason") or "NONE",
+                "last_startup_diagnostic": self.last_startup_diagnostic,
+                "last_output_diagnostic": self.last_output_diagnostic,
             },
             "stop_confirmation": {
                 "stop_command_issued": stop_issued or (self.motor_controller.stop_command_issued_at is not None),
@@ -1063,6 +1118,20 @@ class SafetyEngine:
     def _classify_offline_fault(fault_reason: str, fault_class: str) -> Dict[str, str]:
         reason_u = fault_reason.upper()
         cls_u = fault_class.upper()
+        if cls_u == "MOTOR_DRIVE_OR_HALL_UNCONFIRMED" or "ZERO_HALL_FEEDBACK_OR_NON_ROTATION" in reason_u:
+            return {
+                "category": "Sensor / Drive Unconfirmed",
+                "subtype": "Zero Hall Feedback or Motor Driver Non-Rotation (Offline)",
+                "component": f"{settings.device_id}:BTS7960 & A3144 (GPIO25/26/27/14/32)",
+                "severity": "HIGH",
+            }
+        if "HALL_FEEDBACK_MISSING_MOTOR_ACTIVE" in reason_u:
+            return {
+                "category": "Sensor Fault",
+                "subtype": "A3144 Hall Feedback Missing During Active Motion (Offline)",
+                "component": f"{settings.device_id}:A3144:GPIO32",
+                "severity": "HIGH",
+            }
         if cls_u == "SENSOR_CONFIG_FAULT" or "CONFIG" in reason_u or "MPU6500_UNEXPECTED_RESET" in reason_u:
             return {
                 "category": "Sensor Fault",

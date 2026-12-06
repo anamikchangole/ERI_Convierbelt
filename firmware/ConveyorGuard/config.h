@@ -51,29 +51,28 @@
 #define HALL_DEBOUNCE_US                2000UL  // 2 ms hardware noise filter
 #define HALL_MIN_ZERO_TIMEOUT_MS        2500UL  // Floor for speed-aware zero-RPM timeout
 
-// --- PWM Configuration & Calibrated Breakaway Curve ---
-#define PWM_FREQ_HZ               20000 // 20 kHz (ultrasonic, quiet motor operation)
+// --- PWM Configuration & Calibrated BTS7960 Drive ---
+// 1 kHz (1 ms period) matches BTS7960/IBT-2 74HC244 switching characteristics without
+// 20 kHz dead-time pulse starvation or excessive I2C switching EMI.
+// LPWM (GPIO26) stays solid LOW GPIO for strict unidirectional safety.
+#define PWM_FREQ_HZ               1000  // 1 kHz (optimal for BTS7960 H-bridge torque)
 #define PWM_RESOLUTION_BITS       8     // 0 - 255 duty
 #define PWM_CH_RPWM               0
 #define PWM_CH_LPWM               1
-#define DEFAULT_MIN_START_DUTY_PCT      60    // Initial breakaway duty (%)
-#define DEFAULT_KICKSTART_DURATION_MS   250UL // Brief static-friction breakaway window
-#define DEFAULT_MIN_RUNNING_DUTY_PCT    40    // Minimum steady running duty (%) at min RPM
+#define I2C_BUS_CLOCK_HZ          100000UL // 100 kHz standard I2C for high noise immunity
+#define DEFAULT_MIN_START_DUTY_PCT      85    // Calibrated breakaway duty (%) to overcome gearbox static friction
+#define DEFAULT_KICKSTART_DURATION_MS   600UL // Brief static-friction breakaway window (ms)
+#define DEFAULT_MIN_RUNNING_DUTY_PCT    50    // Minimum steady running duty (%) at min RPM
 #define DEFAULT_MAX_RUNNING_DUTY_PCT    95    // Maximum running duty (%) at max RPM
+#define OUTPUT_DIAG_DEFAULT_MS          2500UL // Safe bounded Digital vs PWM diagnostic duration
+#define OUTPUT_DIAG_MAX_MS              3000UL // Hard upper cap (3s) for output diagnostic mode
 
-// --- Default Operating Mode & Deliberate Local Enable ---
+// --- Default Operating Mode ---
 // ESP32 boots in STANDALONE mode by default so normal motor operation is
-// independent of website/backend availability, while NEVER auto-starting on boot,
-// watchdog reset, or fault recovery without a deliberate local operator action.
-// Uses onboard ESP32 Dev Module BOOT tactile button (GPIO0, INPUT_PULLUP after
-// boot settle) so ZERO external wiring or existing GPIO assignments change.
+// independent of website/backend heartbeat, while NEVER auto-starting on boot,
+// watchdog reset, or fault recovery without an explicit operator command.
 #define DEFAULT_STANDALONE_MODE         true
 #define DEFAULT_STANDALONE_TARGET_RPM   120.0f
-#define PIN_LOCAL_ENABLE_BTN            0       // Onboard BOOT button (active LOW after boot)
-#define LOCAL_ENABLE_BOOT_SETTLE_MS     1500UL  // Ignore boot window after reset
-#define LOCAL_BTN_IDLE_CONFIRM_MS       200UL   // Require idle HIGH observed before any edge
-#define LOCAL_BTN_DEBOUNCE_MS           80UL    // Minimum stable press duration (ms)
-#define LOCAL_BTN_LONG_PRESS_MS         1500UL  // Hold >= 1.5s clears fault latch to STOPPED
 
 // --- Timing Intervals (Non-blocking millis) ---
 #define TELEMETRY_INTERVAL_MS     200UL   // 5 Hz structured telemetry
@@ -91,7 +90,8 @@
 #define DEFAULT_MAX_TEMP_C              65.0f
 #define DEFAULT_MAX_VIBRATION_RMS       1.80f   // m/s^2 dynamic RMS
 #define IDLE_DISTURBANCE_VIB_RMS        0.45f   // Stationary handling vs calm idle threshold
-#define VIBRATION_START_SETTLE_MS       350UL   // Brief kickstart/switch-release window (severe >1.5x trips immediately)
+#define VIBRATION_START_SETTLE_MS       500UL   // Brief kickstart/switch settle (severe >1.5x trips immediately)
+#define MOTION_VERIFY_VIB_RMS           0.15f   // Minimum dynamic vibration indicating rotor motion when Hall=0
 #define DEFAULT_STALL_TIMEOUT_MS        2500UL  // Commanded > 25 RPM but actual < 5 RPM
 #define DEFAULT_DEMO_SPEED_REDUCTION    0.65f   // Safe bounded speed factor during mech demo
 

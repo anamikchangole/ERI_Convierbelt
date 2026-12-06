@@ -71,47 +71,76 @@ struct IndicatorStates {
   bool buzzerOn = false;
 };
 
+enum DriveOutputMode {
+  DRIVE_STOPPED = 0,
+  DRIVE_PWM = 1,
+  DRIVE_DIGITAL_FULL = 2
+};
+
+inline const char* driveOutputModeStr(DriveOutputMode d) {
+  switch (d) {
+    case DRIVE_PWM:          return "PWM";
+    case DRIVE_DIGITAL_FULL: return "DIGITAL_FULL";
+    default:                 return "STOPPED";
+  }
+}
+
 class MotorProtectionController {
 public:
+  bool attachRpwmLedc() {
+#if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
+    bool rPwmOk = ledcAttach(PIN_BTS_RPWM, PWM_FREQ_HZ, PWM_RESOLUTION_BITS);
+    bool rZeroOk = rPwmOk ? ledcWrite(PIN_BTS_RPWM, 0) : false;
+    _ledcActualFreqHz = rPwmOk ? ledcReadFreq(PIN_BTS_RPWM) : 0;
+    _ledcReadDutyRaw = rZeroOk ? ledcRead(PIN_BTS_RPWM) : 0;
+    _rpwmAttachedLedc = (rPwmOk && rZeroOk && _ledcActualFreqHz > 0);
+    return _rpwmAttachedLedc;
+#else
+    ledcSetup(PWM_CH_RPWM, PWM_FREQ_HZ, PWM_RESOLUTION_BITS);
+    ledcAttachPin(PIN_BTS_RPWM, PWM_CH_RPWM);
+    ledcWrite(PWM_CH_RPWM, 0);
+    _ledcActualFreqHz = PWM_FREQ_HZ;
+    _ledcReadDutyRaw = 0;
+    _rpwmAttachedLedc = true;
+    return true;
+#endif
+  }
+
   void begin() {
     pinMode(PIN_BTS_R_EN, OUTPUT);
     pinMode(PIN_BTS_L_EN, OUTPUT);
     digitalWrite(PIN_BTS_R_EN, LOW);
     digitalWrite(PIN_BTS_L_EN, LOW);
 
-#if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
-    bool rPwmOk = ledcAttach(PIN_BTS_RPWM, PWM_FREQ_HZ, PWM_RESOLUTION_BITS);
-    bool lPwmOk = ledcAttach(PIN_BTS_LPWM, PWM_FREQ_HZ, PWM_RESOLUTION_BITS);
-    bool rZeroOk = ledcWrite(PIN_BTS_RPWM, 0);
-    bool lZeroOk = ledcWrite(PIN_BTS_LPWM, 0);
-    _pwmInitialized = (rPwmOk && lPwmOk && rZeroOk && lZeroOk);
-#else
-    ledcSetup(PWM_CH_RPWM, PWM_FREQ_HZ, PWM_RESOLUTION_BITS);
-    ledcSetup(PWM_CH_LPWM, PWM_FREQ_HZ, PWM_RESOLUTION_BITS);
-    ledcAttachPin(PIN_BTS_RPWM, PWM_CH_RPWM);
-    ledcAttachPin(PWM_CH_LPWM, PWM_CH_LPWM);
-    ledcWrite(PWM_CH_RPWM, 0);
-    ledcWrite(PWM_CH_LPWM, 0);
-    _pwmInitialized = true;
-#endif
+    // Hold LPWM solid LOW digital GPIO (matching proven unidirectional test)
+    pinMode(PIN_BTS_LPWM, OUTPUT);
+    digitalWrite(PIN_BTS_LPWM, LOW);
+
+    _pwmInitialized = attachRpwmLedc();
+
 
     pinMode(PIN_LED_GREEN_RUN, OUTPUT);
     pinMode(PIN_LED_RED_STOP, OUTPUT);
     pinMode(PIN_LED_YELLOW_ALERT, OUTPUT);
     pinMode(PIN_BUZZER_CTRL, OUTPUT);
-    pinMode(PIN_LOCAL_ENABLE_BTN, INPUT_PULLUP);
 
     _operatingMode = DEFAULT_STANDALONE_MODE ? OP_MODE_STANDALONE : OP_MODE_WEBSITE_CONTROLLED;
     _systemState = _pwmInitialized ? SYS_STOPPED : SYS_FAULT_LATCHED;
+    _driveMode = DRIVE_STOPPED;
+    _lpwmState = false;
     _hardwareArmed = false;
     _standaloneEnabled = false;
     _heartbeatMonitoringEnabled = false;
-    _btnBootTimeMs = millis();
-    _btnIdleHighStartMs = 0;
-    _btnIdleConfirmed = false;
-    _btnPressed = false;
-    _btnPressStartMs = 0;
-    _btnLongPressHandled = false;
+    _diagActive = false;
+    _diagMode = DRIVE_STOPPED;
+    _diagStartMs = 0;
+    _diagDurationMs = OUTPUT_DIAG_DEFAULT_MS;
+    _runStartHallPulses = 0;
+    _lastRunHallDelta = 0;
+    _lastRunMaxRpm = 0.0f;
+    _lastRunPeakVib = 0.0f;
+    _runHallVerified = false;
+    _lastDiagConclusion = "NONE";
     _commandedRpm = 0.0f;
     _pwmDutyPct = 0;
     _appliedPwmDutyPct = 0;
@@ -170,8 +199,8 @@ public:
       rejectReason = "INVALID_OPERATING_MODE: Expected STANDALONE or WEBSITE_CONTROLLED";
       return false;
     }
-    if (_demoActive) {
-      rejectReason = "DEMO_ACTIVE: Stop active demonstration before switching operating mode";
+    if (_demoActive || _diagActive) {
+      rejectReason = "RUN_ACTIVE: Stop active demonstration or output diagnostic before switching operating mode";
       return false;
     }
     if (_faultLatched || _genuineFaultActive) {
@@ -204,132 +233,6 @@ public:
       _heartbeatEstablished = true;
       _heartbeatMonitoringEnabled = true;
     }
-    applyOutputs();
-    return true;
-  }
-
-  // Deliberate local operator button on ESP32 Dev Module onboard BOOT (GPIO0):
-  // - Ignored during initial boot settle window and until idle HIGH is confirmed,
-  //   ensuring reset/power-on/WDT NEVER energize the motor automatically.
-  // - Short press-and-release in STANDALONE mode toggles continuous motor run / stop
-  //   after verifying PWM init, no fault latch, and fresh healthy sensors.
-  // - Long hold (>= 1500 ms) while fault-latched clears fault to STOPPED only
-  //   if sensors are healthy & safe (never auto-restarts motor).
-  void pollLocalEnableButton(const SensorManager& sensors) {
-    unsigned long now = millis();
-    if (now - _btnBootTimeMs < LOCAL_ENABLE_BOOT_SETTLE_MS) {
-      return;
-    }
-
-    bool pressedNow = (digitalRead(PIN_LOCAL_ENABLE_BTN) == LOW);
-    if (!_btnIdleConfirmed) {
-      if (!pressedNow) {
-        if (_btnIdleHighStartMs == 0) {
-          _btnIdleHighStartMs = now;
-        } else if (now - _btnIdleHighStartMs >= LOCAL_BTN_IDLE_CONFIRM_MS) {
-          _btnIdleConfirmed = true;
-        }
-      } else {
-        _btnIdleHighStartMs = 0;
-      }
-      return;
-    }
-
-    if (pressedNow) {
-      if (!_btnPressed) {
-        _btnPressed = true;
-        _btnPressStartMs = now;
-        _btnLongPressHandled = false;
-      } else if (!_btnLongPressHandled && _faultLatched && (now - _btnPressStartMs >= LOCAL_BTN_LONG_PRESS_MS)) {
-        _btnLongPressHandled = true;
-        String rejectReason;
-        if (!resetFault(sensors, rejectReason)) {
-          _motorShutdownReason = rejectReason;
-        }
-      }
-      return;
-    }
-
-    if (_btnPressed) {
-      unsigned long heldMs = now - _btnPressStartMs;
-      bool alreadyHandled = _btnLongPressHandled;
-      _btnPressed = false;
-      _btnLongPressHandled = false;
-
-      if (!alreadyHandled && heldMs >= LOCAL_BTN_DEBOUNCE_MS && heldMs < LOCAL_BTN_LONG_PRESS_MS) {
-        String rejectReason;
-        handleLocalShortPress(sensors, rejectReason);
-      }
-    }
-  }
-
-  bool handleLocalShortPress(const SensorManager& sensors, String& rejectReason) {
-    if (_faultLatched || _genuineFaultActive) {
-      rejectReason = "FAULT_LATCHED: Long-press BOOT (1.5s) or RESET_FAULT required to clear fault";
-      _motorShutdownReason = rejectReason;
-      return false;
-    }
-
-    if (_operatingMode == OP_MODE_WEBSITE_CONTROLLED) {
-      // In WEBSITE_CONTROLLED mode, physical button provides immediate local stop only
-      if (_systemState == SYS_NORMAL_RUNNING || _systemState == SYS_DEMO_ACTIVE) {
-        stopMotor("LOCAL_OPERATOR_STOP");
-        return true;
-      }
-      rejectReason = "WEBSITE_CONTROLLED_MODE: Local start disabled while website control selected";
-      return false;
-    }
-
-    // STANDALONE mode: toggle local motor run/stop deliberately
-    if (_standaloneEnabled && _systemState == SYS_NORMAL_RUNNING) {
-      stopMotor("LOCAL_OPERATOR_STOP");
-      return true;
-    }
-
-    _motorStartRequested = true;
-    _motorStartAccepted = false;
-
-    if (!_pwmInitialized) {
-      rejectReason = "PWM_INIT_FAILED: LEDC motor driver not initialized";
-      _motorShutdownReason = rejectReason;
-      return false;
-    }
-    if (!sensors.hasFreshHealthySensors()) {
-      const SensorTelemetry& st = sensors.getData();
-      if (!st.mpuConfigValid || st.mpuResetDetected) {
-        rejectReason = "MPU6500_CONFIG_OR_RESET_INHIBIT: Waiting for verified ACCEL_CONFIG 0x1C";
-      } else if (st.mpuCalStatus != MPU_CAL_CALIBRATED) {
-        rejectReason = "MPU6500_CALIBRATING: Hold rig stationary for baseline stabilization";
-      } else {
-        rejectReason = "SENSORS_UNHEALTHY_OR_STALE: Local enable blocked until dual-DS18B20, MPU6500 & A3144 are healthy";
-      }
-      _motorShutdownReason = rejectReason;
-      return false;
-    }
-    const SensorTelemetry& s = sensors.getData();
-    bool t1Over = (s.temp1Status == SENSOR_HEALTHY && !isnan(s.temperature1C) && s.temperature1C > _thresholds.maxTempC);
-    bool t2Over = (s.temp2Status == SENSOR_HEALTHY && !isnan(s.temperature2C) && s.temperature2C > _thresholds.maxTempC);
-    if (t1Over || t2Over || s.vibrationRms > _thresholds.maxVibrationRms) {
-      rejectReason = (s.vibrationRms > _thresholds.maxVibrationRms)
-        ? "STARTUP_BLOCKED_UNSAFE_VIBRATION: Physical vibration above safe threshold while idle"
-        : "UNSAFE_PHYSICAL_LIMIT: Temperature exceeds safe threshold";
-      _motorShutdownReason = rejectReason;
-      return false;
-    }
-
-    float targetRpm = constrain(_thresholds.standaloneTargetRpm, _thresholds.minRpm, _thresholds.maxRpm);
-    _standaloneEnabled = true;
-    _motorStartAccepted = true;
-    _motorShutdownReason = "NONE";
-    _commandedRpm = targetRpm;
-    _pwmDutyPct = rpmToPwmPct(targetRpm);
-    _kickstartActive = (s.actualRpm < 2.0f) && (_thresholds.kickstartDurationMs > 0);
-    _systemState = SYS_NORMAL_RUNNING;
-    _activeScenario = "NONE";
-    _activeSubtype = "standalone_local_run";
-    _stallStartMs = 0;
-    _vibFaultStartMs = 0;
-    _motorStartMs = millis();
     applyOutputs();
     return true;
   }
@@ -379,11 +282,6 @@ public:
     _motorStartRequested = true;
     _motorStartAccepted = false;
 
-    if (_operatingMode != OP_MODE_WEBSITE_CONTROLLED) {
-      rejectReason = "STANDALONE_MODE_ACTIVE: Switch to WEBSITE_CONTROLLED mode before remote START_MOTOR";
-      _motorShutdownReason = rejectReason;
-      return false;
-    }
     if (!_pwmInitialized) {
       rejectReason = "PWM_INIT_FAILED: LEDC motor driver not initialized";
       _motorShutdownReason = rejectReason;
@@ -394,18 +292,20 @@ public:
       _motorShutdownReason = rejectReason;
       return false;
     }
-    if (!_hardwareArmed) {
-      rejectReason = "HARDWARE_NOT_ARMED: Explicit ARM_HARDWARE required before START_MOTOR";
-      _motorShutdownReason = rejectReason;
-      return false;
+    if (_operatingMode == OP_MODE_WEBSITE_CONTROLLED) {
+      if (!_hardwareArmed) {
+        rejectReason = "HARDWARE_NOT_ARMED: Explicit ARM_HARDWARE required before START_MOTOR";
+        _motorShutdownReason = rejectReason;
+        return false;
+      }
+      if (_commTimeoutActive || !isHeartbeatFresh()) {
+        rejectReason = "HEARTBEAT_REQUIRED: Valid fresh authenticated heartbeat required before START";
+        _motorShutdownReason = rejectReason;
+        return false;
+      }
     }
-    if (_commTimeoutActive || !isHeartbeatFresh()) {
-      rejectReason = "HEARTBEAT_REQUIRED: Valid fresh authenticated heartbeat required before START";
-      _motorShutdownReason = rejectReason;
-      return false;
-    }
-    if (_demoActive) {
-      rejectReason = "DEMO_ACTIVE: Stop active demonstration first";
+    if (_demoActive || _diagActive) {
+      rejectReason = "RUN_ACTIVE: Stop active demonstration or diagnostic first";
       _motorShutdownReason = rejectReason;
       return false;
     }
@@ -425,18 +325,99 @@ public:
       return false;
     }
 
+    if (_operatingMode == OP_MODE_STANDALONE) {
+      _standaloneEnabled = true;
+    }
     _motorStartAccepted = true;
     _motorShutdownReason = "NONE";
+    _driveMode = DRIVE_PWM;
     _commandedRpm = targetRpm;
     _pwmDutyPct = rpmToPwmPct(targetRpm);
     _kickstartActive = (sensors.getData().actualRpm < 2.0f) && (_thresholds.kickstartDurationMs > 0);
     _systemState = SYS_NORMAL_RUNNING;
     _activeScenario = "NORMAL";
-    _activeSubtype = "nominal_run";
+    _activeSubtype = (_operatingMode == OP_MODE_STANDALONE) ? "standalone_run" : "nominal_run";
     _stallStartMs = 0;
     _vibFaultStartMs = 0;
     _motorStartMs = millis();
+    beginRunDiagnostics(sensors);
     applyOutputs();
+    emitStartupDiagnostic("START_MOTOR", sensors);
+    return true;
+  }
+
+  // Explicit bounded output diagnostic (compares pure digital HIGH vs 1 kHz PWM)
+  bool startOutputDiagnostic(
+    const String& modeStr,
+    uint32_t durationMs,
+    const SensorManager& sensors,
+    String& rejectReason
+  ) {
+    if (modeStr != "DIGITAL_FULL" && modeStr != "PWM") {
+      rejectReason = "INVALID_DIAGNOSTIC_MODE: Expected DIGITAL_FULL or PWM";
+      return false;
+    }
+    uint32_t boundedDuration = (durationMs == 0) ? OUTPUT_DIAG_DEFAULT_MS : durationMs;
+    if (boundedDuration < 500UL || boundedDuration > OUTPUT_DIAG_MAX_MS) {
+      rejectReason = "INVALID_DIAGNOSTIC_DURATION: Duration must be between 500 and 3000 ms";
+      return false;
+    }
+    if (!_pwmInitialized) {
+      rejectReason = "PWM_INIT_FAILED: LEDC motor driver not initialized";
+      return false;
+    }
+    if (_faultLatched || _genuineFaultActive) {
+      rejectReason = "FAULT_LATCHED: Authorized RESET_FAULT required before diagnostic";
+      return false;
+    }
+    if (_operatingMode == OP_MODE_WEBSITE_CONTROLLED) {
+      if (!_hardwareArmed) {
+        rejectReason = "HARDWARE_NOT_ARMED: Explicit ARM_HARDWARE required before diagnostic";
+        return false;
+      }
+      if (_commTimeoutActive || !isHeartbeatFresh()) {
+        rejectReason = "HEARTBEAT_REQUIRED: Valid fresh authenticated heartbeat required";
+        return false;
+      }
+    }
+    if (_demoActive || _diagActive || isMotorRunning()) {
+      rejectReason = "MOTOR_BUSY: Stop active motor run or demo before output diagnostic";
+      return false;
+    }
+    if (!sensors.hasFreshHealthySensors()) {
+      rejectReason = "SENSORS_UNHEALTHY_OR_STALE: Fresh calibrated healthy sensors required";
+      return false;
+    }
+    if (sensors.getData().vibrationRms > _thresholds.maxVibrationRms) {
+      rejectReason = "STARTUP_BLOCKED_UNSAFE_VIBRATION: Physical vibration exceeds safe threshold";
+      return false;
+    }
+
+    _motorStartRequested = true;
+    _motorStartAccepted = true;
+    _motorShutdownReason = "NONE";
+    if (_operatingMode == OP_MODE_STANDALONE) {
+      _standaloneEnabled = true;
+    }
+    _diagActive = true;
+    _diagMode = (modeStr == "DIGITAL_FULL") ? DRIVE_DIGITAL_FULL : DRIVE_PWM;
+    _driveMode = _diagMode;
+    _diagDurationMs = boundedDuration;
+    _diagStartMs = millis();
+
+    float targetRpm = constrain(_thresholds.standaloneTargetRpm, _thresholds.minRpm, _thresholds.maxRpm);
+    _commandedRpm = targetRpm;
+    _pwmDutyPct = (_diagMode == DRIVE_DIGITAL_FULL) ? 100 : rpmToPwmPct(targetRpm);
+    _kickstartActive = (_diagMode == DRIVE_PWM) && (_thresholds.kickstartDurationMs > 0);
+    _systemState = SYS_NORMAL_RUNNING;
+    _activeScenario = "OUTPUT_DIAGNOSTIC";
+    _activeSubtype = modeStr;
+    _stallStartMs = 0;
+    _vibFaultStartMs = 0;
+    _motorStartMs = _diagStartMs;
+    beginRunDiagnostics(sensors);
+    applyOutputs();
+    emitStartupDiagnostic("OUTPUT_DIAGNOSTIC", sensors);
     return true;
   }
 
@@ -464,13 +445,25 @@ public:
   }
 
   void stopMotor(const char* reason = "OPERATOR_STOP") {
+    bool wasRunning = (_systemState == SYS_NORMAL_RUNNING || _systemState == SYS_DEMO_ACTIVE);
+    bool wasDiag = _diagActive;
+    const char* safeReason = reason ? reason : "OPERATOR_STOP";
+    if (wasRunning && _hasSensorSnapshot) {
+      updateRunDiagnostics(_lastSensorSnapshot);
+      emitShutdownDiagnostic(safeReason, _lastSensorSnapshot);
+      if (wasDiag) {
+        emitOutputDiagnosticReport(safeReason, _lastSensorSnapshot);
+      }
+    }
     _commandedRpm = 0.0f;
     _pwmDutyPct = 0;
     _standaloneEnabled = false;
     _kickstartActive = false;
     _stallStartMs = 0;
     _demoActive = false;
-    _motorShutdownReason = reason ? String(reason) : String("OPERATOR_STOP");
+    _diagActive = false;
+    _driveMode = DRIVE_STOPPED;
+    _motorShutdownReason = String(safeReason);
     if (!_faultLatched) {
       _systemState = (_operatingMode == OP_MODE_WEBSITE_CONTROLLED && _hardwareArmed) ? SYS_READY : SYS_STOPPED;
       _activeScenario = "NONE";
@@ -551,6 +544,7 @@ public:
 
     _motorStartAccepted = true;
     _motorShutdownReason = "NONE";
+    _driveMode = DRIVE_PWM;
     _lastDemoRunId = runId;
     _scenarioRunId = runId;
     _activeScenario = scenario;
@@ -569,7 +563,9 @@ public:
       _motorStartMs = millis();
       _stallStartMs = 0;
       _vibFaultStartMs = 0;
+      beginRunDiagnostics(sensors);
       applyOutputs();
+      emitStartupDiagnostic("START_DEMO_NORMAL", sensors);
       return true;
     }
 
@@ -594,7 +590,9 @@ public:
       _pwmDutyPct = rpmToPwmPct(targetRpm);
     }
 
+    beginRunDiagnostics(sensors);
     applyOutputs();
+    emitStartupDiagnostic("START_DEMO", sensors);
     return true;
   }
 
@@ -625,6 +623,12 @@ public:
   }
 
   static String classifyFaultClass(const String& reason) {
+    if (reason.indexOf("ZERO_HALL_FEEDBACK_OR_NON_ROTATION") >= 0) {
+      return "MOTOR_DRIVE_OR_HALL_UNCONFIRMED";
+    }
+    if (reason.indexOf("HALL_FEEDBACK_MISSING_MOTOR_ACTIVE") >= 0) {
+      return "SENSOR_FAULT";
+    }
     if (reason.indexOf("CONFIG") >= 0 || reason.indexOf("MPU6500_UNEXPECTED_RESET") >= 0) {
       return "SENSOR_CONFIG_FAULT";
     }
@@ -639,12 +643,23 @@ public:
 
   void latchFault(const String& reason, bool isGenuineHardwareFault = true) {
     bool wasRunning = (_systemState == SYS_NORMAL_RUNNING || _systemState == SYS_DEMO_ACTIVE);
+    bool wasDiag = _diagActive;
     float preCmdRpm = _commandedRpm;
     int preDuty = _appliedPwmDutyPct;
+
+    if (wasRunning && _hasSensorSnapshot) {
+      updateRunDiagnostics(_lastSensorSnapshot);
+      emitShutdownDiagnostic(reason.c_str(), _lastSensorSnapshot);
+      if (wasDiag) {
+        emitOutputDiagnosticReport(reason.c_str(), _lastSensorSnapshot);
+      }
+    }
 
     _faultLatched = true;
     _standaloneEnabled = false;
     _kickstartActive = false;
+    _diagActive = false;
+    _driveMode = DRIVE_STOPPED;
     if (isGenuineHardwareFault) {
       _genuineFaultActive = true;
       _demoActive = false;
@@ -907,21 +922,36 @@ public:
       }
     }
 
-    // 5. Real physical stall check with speed-aware startup grace time
-    if (isRunning && _commandedRpm > 5.0f) {
+    // 5. Real physical stall / motion verification check (after startup grace)
+    if (isRunning && _commandedRpm > 5.0f && !_diagActive) {
+      updateRunDiagnostics(s);
       unsigned long revMs = (unsigned long)(60000.0f / (max(5.0f, _commandedRpm) * (float)max((uint8_t)1, pulsesPerRev)));
       unsigned long stallGraceMs = max(3500UL, revMs * 2UL + 1000UL);
       if (now - _motorStartMs > stallGraceMs) {
         if (s.actualRpm < 5.0f) {
           if (_stallStartMs == 0) _stallStartMs = now;
           if (now - _stallStartMs >= _thresholds.stallTimeoutMs) {
-            latchFault("GENUINE_MOTOR_STALL_PROTECTION", true);
+            if (_runHallVerified || s.hallOperationEstablished) {
+              latchFault("GENUINE_MOTOR_STALL_PROTECTION", true);
+            } else if (_lastRunHallDelta == 0 && _lastRunPeakVib >= MOTION_VERIFY_VIB_RMS) {
+              latchFault("HALL_FEEDBACK_MISSING_MOTOR_ACTIVE", true);
+            } else {
+              latchFault("ZERO_HALL_FEEDBACK_OR_NON_ROTATION", true);
+            }
             return;
           }
         } else {
           _stallStartMs = 0;
         }
       }
+    } else if (isRunning) {
+      updateRunDiagnostics(s);
+    }
+
+    // 5b. Bounded Digital vs PWM diagnostic completion timer
+    if (_diagActive && (now - _diagStartMs >= _diagDurationMs)) {
+      stopMotor("OUTPUT_DIAGNOSTIC_COMPLETE");
+      return;
     }
 
     // Transition kickstart smoothly back to calibrated steady duty
@@ -952,12 +982,21 @@ public:
   bool isMotorStartRequested() const { return _motorStartRequested; }
   bool isMotorStartAccepted() const { return _motorStartAccepted; }
   bool isDemoActive() const { return _demoActive; }
+  bool isDiagActive() const { return _diagActive; }
   bool isGenuineFaultActive() const { return _genuineFaultActive; }
   float getCommandedRpm() const { return _commandedRpm; }
   int getPwmDutyPct() const { return _pwmDutyPct; }
   int getAppliedPwmDutyPct() const { return _appliedPwmDutyPct; }
   bool getREnState() const { return _rEnState; }
   bool getLEnState() const { return _lEnState; }
+  bool getLpwmState() const { return _lpwmState; }
+  DriveOutputMode getDriveMode() const { return _driveMode; }
+  uint32_t getLedcActualFreqHz() const { return _ledcActualFreqHz; }
+  uint32_t getLedcReadDutyRaw() const { return _ledcReadDutyRaw; }
+  uint32_t getLastRunHallDelta() const { return _lastRunHallDelta; }
+  float getLastRunMaxRpm() const { return _lastRunMaxRpm; }
+  float getLastRunPeakVib() const { return _lastRunPeakVib; }
+  const String& getLastDiagConclusion() const { return _lastDiagConclusion; }
   bool isFaultLatched() const { return _faultLatched; }
   const String& getFaultReason() const { return _faultReason; }
   const String& getMotorShutdownReason() const { return _motorShutdownReason; }
@@ -986,14 +1025,23 @@ private:
   OperatingMode _operatingMode = DEFAULT_STANDALONE_MODE ? OP_MODE_STANDALONE : OP_MODE_WEBSITE_CONTROLLED;
   SystemState _systemState = SYS_STOPPED;
   bool _pwmInitialized = false;
+  bool _rpwmAttachedLedc = false;
   bool _standaloneEnabled = false;
   bool _hardwareArmed = false;
-  unsigned long _btnBootTimeMs = 0;
-  unsigned long _btnIdleHighStartMs = 0;
-  bool _btnIdleConfirmed = false;
-  bool _btnPressed = false;
-  unsigned long _btnPressStartMs = 0;
-  bool _btnLongPressHandled = false;
+  bool _diagActive = false;
+  DriveOutputMode _diagMode = DRIVE_STOPPED;
+  DriveOutputMode _driveMode = DRIVE_STOPPED;
+  unsigned long _diagStartMs = 0;
+  uint32_t _diagDurationMs = OUTPUT_DIAG_DEFAULT_MS;
+  uint32_t _ledcActualFreqHz = 0;
+  uint32_t _ledcReadDutyRaw = 0;
+  bool _lpwmState = false;
+  uint32_t _runStartHallPulses = 0;
+  uint32_t _lastRunHallDelta = 0;
+  float _lastRunMaxRpm = 0.0f;
+  float _lastRunPeakVib = 0.0f;
+  bool _runHallVerified = false;
+  String _lastDiagConclusion = "NONE";
   bool _motorStartRequested = false;
   bool _motorStartAccepted = false;
   bool _heartbeatEstablished = false;
@@ -1048,6 +1096,97 @@ private:
     return constrain((int)roundf(pct), _thresholds.minRunningDutyPct, _thresholds.maxRunningDutyPct);
   }
 
+  void beginRunDiagnostics(const SensorManager& sensors) {
+    const SensorTelemetry& s = sensors.getData();
+    _runStartHallPulses = s.pulseCount;
+    _lastRunHallDelta = 0;
+    _lastRunMaxRpm = s.actualRpm;
+    _lastRunPeakVib = s.vibrationRms;
+    _runHallVerified = (s.actualRpm >= 5.0f);
+  }
+
+  void updateRunDiagnostics(const SensorTelemetry& s) {
+    _lastRunHallDelta = (s.pulseCount >= _runStartHallPulses) ? (s.pulseCount - _runStartHallPulses) : 0;
+    if (s.actualRpm > _lastRunMaxRpm) _lastRunMaxRpm = s.actualRpm;
+    if (s.vibrationRms > _lastRunPeakVib) _lastRunPeakVib = s.vibrationRms;
+    if (s.actualRpm >= 5.0f || _lastRunHallDelta >= 2) {
+      _runHallVerified = true;
+    }
+  }
+
+  String computeDiagConclusion() const {
+    if (_runHallVerified || _lastRunHallDelta >= 2 || _lastRunMaxRpm >= 5.0f) {
+      return "ROTATION_CONFIRMED_WITH_HALL";
+    }
+    if (_lastRunPeakVib >= MOTION_VERIFY_VIB_RMS) {
+      return "VIBRATION_ACTIVE_HALL_PULSES_ZERO";
+    }
+    return "NO_ROTATION_AND_ZERO_HALL_PULSES";
+  }
+
+  void emitStartupDiagnostic(const char* trigger, const SensorManager& sensors) const {
+    const SensorTelemetry& s = sensors.getData();
+    Serial.printf(
+      "{\"type\":\"startup_diagnostic\",\"phase\":\"START\",\"trigger\":\"%s\",\"operating_mode\":\"%s\",\"drive_output_mode\":\"%s\",\"commanded_rpm\":%.2f,\"requested_pwm_pct\":%d,\"applied_pwm_pct\":%d,\"pwm_freq_hz\":%lu,\"ledc_read_duty_raw\":%lu,\"r_en_state\":%s,\"l_en_state\":%s,\"lpwm_state\":%s,\"hall_pulse_count\":%lu,\"hall_pin_state\":%s,\"vibration_rms\":%.4f,\"uptime_ms\":%lu}\n",
+      trigger ? trigger : "START",
+      operatingModeStr(_operatingMode),
+      driveOutputModeStr(_driveMode),
+      _commandedRpm,
+      _pwmDutyPct,
+      _appliedPwmDutyPct,
+      (unsigned long)_ledcActualFreqHz,
+      (unsigned long)_ledcReadDutyRaw,
+      _rEnState ? "true" : "false",
+      _lEnState ? "true" : "false",
+      _lpwmState ? "true" : "false",
+      (unsigned long)s.pulseCount,
+      s.hallPinState ? "true" : "false",
+      s.vibrationRms,
+      millis()
+    );
+  }
+
+  void emitShutdownDiagnostic(const char* reason, const SensorTelemetry& s) const {
+    unsigned long durMs = (millis() >= _motorStartMs) ? (millis() - _motorStartMs) : 0;
+    Serial.printf(
+      "{\"type\":\"startup_diagnostic\",\"phase\":\"PRE_SHUTDOWN\",\"reason\":\"%s\",\"drive_output_mode\":\"%s\",\"requested_pwm_pct\":%d,\"applied_pwm_pct\":%d,\"pwm_freq_hz\":%lu,\"ledc_read_duty_raw\":%lu,\"r_en_state\":%s,\"l_en_state\":%s,\"lpwm_state\":%s,\"hall_pulse_count\":%lu,\"hall_delta\":%lu,\"max_rpm_seen\":%.2f,\"peak_vib_rms\":%.4f,\"run_duration_ms\":%lu,\"uptime_ms\":%lu}\n",
+      reason ? reason : "STOP",
+      driveOutputModeStr(_driveMode),
+      _pwmDutyPct,
+      _appliedPwmDutyPct,
+      (unsigned long)_ledcActualFreqHz,
+      (unsigned long)_ledcReadDutyRaw,
+      _rEnState ? "true" : "false",
+      _lEnState ? "true" : "false",
+      _lpwmState ? "true" : "false",
+      (unsigned long)s.pulseCount,
+      (unsigned long)_lastRunHallDelta,
+      _lastRunMaxRpm,
+      _lastRunPeakVib,
+      durMs,
+      millis()
+    );
+  }
+
+  void emitOutputDiagnosticReport(const char* reason, const SensorTelemetry& s) {
+    _lastDiagConclusion = computeDiagConclusion();
+    unsigned long elapsedMs = (millis() >= _diagStartMs) ? (millis() - _diagStartMs) : 0;
+    Serial.printf(
+      "{\"type\":\"diagnostic_report\",\"mode\":\"%s\",\"reason\":\"%s\",\"duration_ms\":%lu,\"hall_pulses\":%lu,\"hall_delta\":%lu,\"max_rpm\":%.2f,\"peak_vib_rms\":%.4f,\"pwm_freq_hz\":%lu,\"applied_pwm_pct\":%d,\"conclusion\":\"%s\",\"uptime_ms\":%lu}\n",
+      driveOutputModeStr(_diagMode),
+      reason ? reason : "COMPLETE",
+      elapsedMs,
+      (unsigned long)s.pulseCount,
+      (unsigned long)_lastRunHallDelta,
+      _lastRunMaxRpm,
+      _lastRunPeakVib,
+      (unsigned long)_ledcActualFreqHz,
+      _appliedPwmDutyPct,
+      _lastDiagConclusion.c_str(),
+      millis()
+    );
+  }
+
   void writeMotorPwm(int dutyPct) {
     bool modeAuthorized = (_operatingMode == OP_MODE_STANDALONE)
                             ? _standaloneEnabled
@@ -1055,19 +1194,56 @@ private:
     bool allowDrive = _pwmInitialized &&
                       (_systemState == SYS_NORMAL_RUNNING || _systemState == SYS_DEMO_ACTIVE) &&
                       modeAuthorized && !_faultLatched && !_genuineFaultActive;
+
+    // Keep LPWM always solid digital LOW (matching working unidirectional wiring)
+    pinMode(PIN_BTS_LPWM, OUTPUT);
+    digitalWrite(PIN_BTS_LPWM, LOW);
+    _lpwmState = false;
+
     if (dutyPct <= 0 || !allowDrive) {
       digitalWrite(PIN_BTS_R_EN, LOW);
       digitalWrite(PIN_BTS_L_EN, LOW);
       _rEnState = false;
       _lEnState = false;
       _appliedPwmDutyPct = 0;
-#if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
-      ledcWrite(PIN_BTS_RPWM, 0);
-      ledcWrite(PIN_BTS_LPWM, 0);
-#else
-      ledcWrite(PWM_CH_RPWM, 0);
-      ledcWrite(PWM_CH_LPWM, 0);
-#endif
+      _driveMode = DRIVE_STOPPED;
+      if (!_rpwmAttachedLedc) {
+        attachRpwmLedc();
+      } else {
+        ledcWriteSafe(0);
+      }
+      return;
+    }
+
+    if (_driveMode == DRIVE_DIGITAL_FULL) {
+      // Explicit bounded diagnostic: pure digital HIGH matching proven standalone test
+      if (_rpwmAttachedLedc) {
+        detachRpwmLedc();
+      }
+      pinMode(PIN_BTS_RPWM, OUTPUT);
+      digitalWrite(PIN_BTS_RPWM, HIGH);
+      _ledcActualFreqHz = 0;
+      _ledcReadDutyRaw = 255;
+      _appliedPwmDutyPct = 100;
+      digitalWrite(PIN_BTS_R_EN, HIGH);
+      digitalWrite(PIN_BTS_L_EN, HIGH);
+      _rEnState = true;
+      _lEnState = true;
+      return;
+    }
+
+    // Normal calibrated 1 kHz PWM path
+    _driveMode = DRIVE_PWM;
+    if (!_rpwmAttachedLedc && !attachRpwmLedc()) {
+      digitalWrite(PIN_BTS_R_EN, LOW);
+      digitalWrite(PIN_BTS_L_EN, LOW);
+      _rEnState = false;
+      _lEnState = false;
+      _appliedPwmDutyPct = 0;
+      _faultLatched = true;
+      _genuineFaultActive = true;
+      _faultReason = "PWM_ATTACH_FAILED";
+      _motorShutdownReason = "PWM_ATTACH_FAILED";
       return;
     }
 
@@ -1076,14 +1252,7 @@ private:
       effectiveDutyPct = constrain(max(dutyPct, _thresholds.minStartDutyPct), _thresholds.minRunningDutyPct, 100);
     }
     int pwmVal = map(constrain(effectiveDutyPct, 0, 100), 0, 100, 0, 255);
-    digitalWrite(PIN_BTS_R_EN, HIGH);
-    digitalWrite(PIN_BTS_L_EN, HIGH);
-    _rEnState = true;
-    _lEnState = true;
-#if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
-    bool w1 = ledcWrite(PIN_BTS_RPWM, pwmVal);
-    bool w2 = ledcWrite(PIN_BTS_LPWM, 0);
-    if (!w1 || !w2) {
+    if (!ledcWriteSafe(pwmVal)) {
       digitalWrite(PIN_BTS_R_EN, LOW);
       digitalWrite(PIN_BTS_L_EN, LOW);
       _rEnState = false;
@@ -1095,11 +1264,41 @@ private:
       _motorShutdownReason = "PWM_WRITE_FAILED";
       return;
     }
+    // Assert enable pins AFTER valid PWM waveform is established on RPWM
+    digitalWrite(PIN_BTS_R_EN, HIGH);
+    digitalWrite(PIN_BTS_L_EN, HIGH);
+    _rEnState = true;
+    _lEnState = true;
+    _appliedPwmDutyPct = effectiveDutyPct;
+  }
+
+  void detachRpwmLedc() {
+    if (!_rpwmAttachedLedc) return;
+#if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
+    ledcDetach(PIN_BTS_RPWM);
+#else
+    ledcDetachPin(PIN_BTS_RPWM);
+#endif
+    _rpwmAttachedLedc = false;
+    pinMode(PIN_BTS_RPWM, OUTPUT);
+    digitalWrite(PIN_BTS_RPWM, LOW);
+    _ledcReadDutyRaw = 0;
+  }
+
+  bool ledcWriteSafe(int pwmVal) {
+#if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
+    bool ok = ledcWrite(PIN_BTS_RPWM, pwmVal);
+    if (ok) {
+      _ledcActualFreqHz = ledcReadFreq(PIN_BTS_RPWM);
+      _ledcReadDutyRaw = ledcRead(PIN_BTS_RPWM);
+    }
+    return ok;
 #else
     ledcWrite(PWM_CH_RPWM, pwmVal);
-    ledcWrite(PWM_CH_LPWM, 0);
+    _ledcActualFreqHz = PWM_FREQ_HZ;
+    _ledcReadDutyRaw = pwmVal;
+    return true;
 #endif
-    _appliedPwmDutyPct = effectiveDutyPct;
   }
 
   void applyOutputs() {

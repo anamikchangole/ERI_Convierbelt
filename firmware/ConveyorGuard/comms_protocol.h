@@ -144,14 +144,38 @@ public:
     Serial.print(motor.getREnState() ? "true" : "false");
     Serial.print(",\"l_en_state\":");
     Serial.print(motor.getLEnState() ? "true" : "false");
+    Serial.print(",\"lpwm_state\":");
+    Serial.print(motor.getLpwmState() ? "true" : "false");
+    Serial.print(",\"drive_output_mode\":\"");
+    Serial.print(driveOutputModeStr(motor.getDriveMode()));
+    Serial.print("\"");
+    Serial.print(",\"ledc_actual_freq_hz\":");
+    Serial.print(motor.getLedcActualFreqHz());
+    Serial.print(",\"ledc_read_duty_raw\":");
+    Serial.print(motor.getLedcReadDutyRaw());
     Serial.print(",\"motor_start_requested\":");
     Serial.print(motor.isMotorStartRequested() ? "true" : "false");
     Serial.print(",\"motor_start_accepted\":");
     Serial.print(motor.isMotorStartAccepted() ? "true" : "false");
     Serial.print(",\"hall_pulse_count\":");
     Serial.print(d.pulseCount);
+    Serial.print(",\"hall_pin_state\":");
+    Serial.print(d.hallPinState ? "true" : "false");
+    Serial.print(",\"hall_last_pulse_age_ms\":");
+    Serial.print(d.hallLastPulseAgeMs);
     Serial.print(",\"hall_operation_established\":");
     Serial.print(d.hallOperationEstablished ? "true" : "false");
+    Serial.print(",\"last_run_hall_delta\":");
+    Serial.print(motor.getLastRunHallDelta());
+    Serial.print(",\"last_run_max_rpm\":");
+    Serial.print(motor.getLastRunMaxRpm(), 2);
+    Serial.print(",\"last_run_peak_vib\":");
+    Serial.print(motor.getLastRunPeakVib(), 4);
+    Serial.print(",\"last_diag_conclusion\":\"");
+    Serial.print(motor.getLastDiagConclusion());
+    Serial.print("\"");
+    Serial.print(",\"diag_active\":");
+    Serial.print(motor.isDiagActive() ? "true" : "false");
     Serial.print(",\"motor_status\":\"");
     Serial.print(motorStateStr(sysState, motor.getCommandedRpm()));
     Serial.print("\"");
@@ -162,8 +186,6 @@ public:
     Serial.print(motor.isStandaloneEnabled() ? "true" : "false");
     Serial.print(",\"standalone_target_rpm\":");
     Serial.print(motor.getThresholds().standaloneTargetRpm, 1);
-    Serial.print(",\"local_enable_pin\":");
-    Serial.print(PIN_LOCAL_ENABLE_BTN);
     Serial.print(",\"system_state\":\"");
     Serial.print(systemStateStr(sysState));
     Serial.print("\"");
@@ -775,6 +797,18 @@ private:
       return;
     }
 
+    if (cmd == "START_OUTPUT_DIAGNOSTIC") {
+      String modeStr = getStr(kvs, kvCount, "mode", "DIGITAL_FULL");
+      long durMs = getLong(kvs, kvCount, "duration_ms", (long)OUTPUT_DIAG_DEFAULT_MS);
+      String reason;
+      if (motor.startOutputDiagnostic(modeStr, (uint32_t)durMs, sensors, reason)) {
+        sendAck(cmdId, "OK", "OUTPUT_DIAGNOSTIC_STARTED", motor);
+      } else {
+        sendAck(cmdId, "REJECTED", reason, motor);
+      }
+      return;
+    }
+
     if (cmd == "STOP_MOTOR") {
       motor.stopMotor("COMMAND_STOP");
       sendAck(cmdId, "OK", "MOTOR_STOPPED", motor);
@@ -934,9 +968,9 @@ private:
         return;
       }
       if (hasKey(kvs, kvCount, "kickstart_duration_ms") &&
-          (kickstartMs < 0 || kickstartMs > 600)) {
+          (kickstartMs < 0 || kickstartMs > 1000)) {
         sendAck(cmdId, "REJECTED",
-                "INVALID_CALIBRATION_BOUNDS: kickstart_duration_ms [0, 600]",
+                "INVALID_CALIBRATION_BOUNDS: kickstart_duration_ms [0, 1000]",
                 motor);
         return;
       }

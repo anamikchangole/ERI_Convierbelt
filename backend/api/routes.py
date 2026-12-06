@@ -53,6 +53,12 @@ class OperatingModeRequest(BaseModel):
     auth_token: Optional[str] = None
 
 
+class OutputDiagnosticRequest(BaseModel):
+    mode: str = "DIGITAL_FULL"  # DIGITAL_FULL | PWM
+    duration_ms: int = Field(default=2500, ge=500, le=3000)
+    auth_token: Optional[str] = None
+
+
 class MotorCommandRequest(BaseModel):
     cmd: str
     target_rpm: Optional[float] = None
@@ -87,9 +93,9 @@ class CalibrationUpdateRequest(BaseModel):
     heartbeat_timeout_sec: float = Field(ge=1.0, le=60.0)
     buzzer_active_high: Optional[bool] = None
     demo_speed_reduction_factor: Optional[float] = Field(default=None, ge=0.30, le=0.90)
-    min_start_duty_pct: int = Field(default=60, ge=25, le=95)
-    kickstart_duration_ms: int = Field(default=250, ge=0, le=600)
-    min_running_duty_pct: int = Field(default=40, ge=20, le=85)
+    min_start_duty_pct: int = Field(default=85, ge=25, le=95)
+    kickstart_duration_ms: int = Field(default=600, ge=0, le=1000)
+    min_running_duty_pct: int = Field(default=50, ge=20, le=85)
     max_running_duty_pct: int = Field(default=95, ge=40, le=100)
     standalone_target_rpm: float = Field(default=120.0, ge=20.0, le=250.0)
     relearn_roms: bool = False
@@ -139,6 +145,11 @@ class TelemetryIngestRequest(BaseModel):
     calculated_pwm_duty: Optional[int] = None
     applied_pwm_duty: Optional[int] = None
     pwm_initialized: Optional[bool] = None
+    drive_output_mode: Optional[str] = None
+    ledc_actual_freq_hz: Optional[int] = None
+    ledc_read_duty_raw: Optional[int] = None
+    lpwm_state: Optional[bool] = None
+    diag_active: Optional[bool] = None
     r_en_state: Optional[bool] = None
     l_en_state: Optional[bool] = None
     motor_start_requested: Optional[bool] = None
@@ -148,13 +159,18 @@ class TelemetryIngestRequest(BaseModel):
     last_ack_status: Optional[str] = None
     last_ack_detail: Optional[str] = None
     hall_pulse_count: int = 0
+    hall_pin_state: Optional[bool] = None
+    hall_last_pulse_age_ms: Optional[int] = None
+    last_run_hall_delta: Optional[int] = None
+    last_run_max_rpm: Optional[float] = None
+    last_run_peak_vib: Optional[float] = None
+    last_diag_conclusion: Optional[str] = None
     hall_operation_established: Optional[bool] = None
     motor_status: Optional[str] = None
     system_state: Optional[str] = None
     operating_mode: Optional[str] = None
     standalone_enabled: Optional[bool] = None
     standalone_target_rpm: Optional[float] = None
-    local_enable_pin: Optional[int] = None
     armed: Optional[bool] = None
     fault_latched: bool = False
     genuine_fault_active: bool = False
@@ -208,6 +224,7 @@ class RuntimeContainer:
             on_telemetry=self._handle_hardware_telemetry,
             on_boot=self._handle_esp32_boot,
             on_offline_incident=self._handle_offline_incident,
+            on_diagnostic_event=self._handle_diagnostic_event,
         )
         self.motor_controller = MotorController(self.serial_manager)
         self.safety_engine = SafetyEngine(self.motor_controller)
@@ -274,6 +291,18 @@ class RuntimeContainer:
                 )
             if result.get("created") and self.safety_engine.latest_state:
                 self.ws_hub.broadcast_threadsafe(self.safety_engine.latest_state)
+
+    def _handle_diagnostic_event(self, packet: Dict[str, Any]) -> None:
+        pkt_type = packet.get("type")
+        if pkt_type == "startup_diagnostic":
+            self.safety_engine.last_startup_diagnostic = packet
+        elif pkt_type == "diagnostic_report":
+            self.safety_engine.last_output_diagnostic = packet
+        if self.safety_engine.latest_state:
+            msd = self.safety_engine.latest_state.setdefault("motor_startup_diagnostics", {})
+            msd["last_startup_diagnostic"] = self.safety_engine.last_startup_diagnostic
+            msd["last_output_diagnostic"] = self.safety_engine.last_output_diagnostic
+            self.ws_hub.broadcast_threadsafe(self.safety_engine.latest_state)
 
     def _handle_sim_telemetry(self, telemetry: Dict[str, Any], cyber_trigger: Optional[str]) -> None:
         state = self.safety_engine.process_telemetry(
@@ -573,6 +602,79 @@ def set_operating_mode(req: OperatingModeRequest, request: Request, db: Database
     }
 
 
+@router.post("/hardware/output-diagnostic")
+def run_output_diagnostic(req: OutputDiagnosticRequest, request: Request, db: Database = Depends(get_db)):
+    diag_mode = (req.mode or "DIGITAL_FULL").upper().strip()
+    if diag_mode not in ("DIGITAL_FULL", "PWM"):
+        raise HTTPException(status_code=422, detail="mode must be DIGITAL_FULL or PWM")
+
+    client_host = request.client.host if request.client else ""
+    is_local_origin = client_host in ("127.0.0.1", "::1", "localhost", "testclient") and not request.headers.get("x-forwarded-for")
+    bearer = _extract_token(request.headers.get("authorization"), None)
+    has_valid_jwt = bool(bearer and verify_access_token(bearer))
+
+    if req.auth_token is not None:
+        token = req.auth_token
+    elif has_valid_jwt or is_local_origin:
+        token = settings.operator_session_token
+    else:
+        token = ""
+
+    cmd_id = f"CMD-{uuid.uuid4().hex[:10].upper()}"
+    seq = runtime.next_seq()
+    params = {"mode": diag_mode, "duration_ms": req.duration_ms}
+    verdict = runtime.safety_engine.ids_monitor.inspect_incoming_command({
+        "cmd_id": cmd_id,
+        "cmd": "START_OUTPUT_DIAGNOSTIC",
+        "auth_token": token,
+        "session_id": "REMOTE-DIAG" if not is_local_origin else "UI-OPERATOR-01",
+        "seq": seq,
+        "params": params,
+    })
+    if verdict.detected:
+        db["security_events"].insert_one({
+            "event_uid": f"SEC-{uuid.uuid4().hex[:8].upper()}",
+            "device_id": settings.device_id,
+            "timestamp": utcnow(),
+            "source_mode": "HARDWARE",
+            "attack_type": verdict.attack_type,
+            "classification": verdict.classification,
+            "severity": verdict.severity,
+            "blocked": True,
+            "source_actor": client_host or "UNKNOWN_REMOTE",
+            "description": f"Unauthorized output diagnostic rejected: {verdict.description}",
+            "evidence_json": verdict.evidence,
+        })
+        return {
+            "accepted": False,
+            "blocked_by_ids": True,
+            "cmd_id": cmd_id,
+            "status": "BLOCKED_BY_IDS",
+            "detail": verdict.description,
+        }
+
+    res = runtime.motor_controller.validate_and_execute(
+        cmd="START_OUTPUT_DIAGNOSTIC",
+        params=params,
+        auth_token=token,
+    )
+    db["command_logs"].insert_one({
+        "cmd_id": res.get("cmd_id") or cmd_id,
+        "device_id": settings.device_id,
+        "session_id": "UI-OPERATOR-01",
+        "sequence": seq,
+        "command": "START_OUTPUT_DIAGNOSTIC",
+        "params_json": params,
+        "source_mode": "HARDWARE",
+        "auth_verified": True,
+        "ack_status": res.get("status", "UNKNOWN"),
+        "ack_detail": res.get("detail", ""),
+        "latency_ms": res.get("latency_ms", 0.0),
+        "timestamp": utcnow(),
+    })
+    return {**res, "mode": diag_mode, "duration_ms": req.duration_ms}
+
+
 # --- Motor Control & Cybersecurity Verification ---
 @router.post("/control/command")
 def send_motor_command(req: MotorCommandRequest, db: Database = Depends(get_db)):
@@ -756,6 +858,11 @@ def ingest_telemetry(req: TelemetryIngestRequest):
         "calculated_pwm_duty": req.calculated_pwm_duty if req.calculated_pwm_duty is not None else req.pwm_duty,
         "applied_pwm_duty": req.applied_pwm_duty if req.applied_pwm_duty is not None else req.pwm_duty,
         "pwm_initialized": req.pwm_initialized if req.pwm_initialized is not None else True,
+        "drive_output_mode": req.drive_output_mode,
+        "ledc_actual_freq_hz": req.ledc_actual_freq_hz,
+        "ledc_read_duty_raw": req.ledc_read_duty_raw,
+        "lpwm_state": req.lpwm_state,
+        "diag_active": req.diag_active,
         "r_en_state": req.r_en_state if req.r_en_state is not None else (motor_status == "RUNNING"),
         "l_en_state": req.l_en_state if req.l_en_state is not None else (motor_status == "RUNNING"),
         "motor_start_requested": req.motor_start_requested,
@@ -765,13 +872,18 @@ def ingest_telemetry(req: TelemetryIngestRequest):
         "last_ack_status": req.last_ack_status,
         "last_ack_detail": req.last_ack_detail,
         "hall_pulse_count": req.hall_pulse_count,
+        "hall_pin_state": req.hall_pin_state,
+        "hall_last_pulse_age_ms": req.hall_last_pulse_age_ms,
+        "last_run_hall_delta": req.last_run_hall_delta,
+        "last_run_max_rpm": req.last_run_max_rpm,
+        "last_run_peak_vib": req.last_run_peak_vib,
+        "last_diag_conclusion": req.last_diag_conclusion,
         "hall_operation_established": req.hall_operation_established,
         "motor_status": motor_status,
         "system_state": req.system_state or ("RUNNING" if motor_status == "RUNNING" else "STOPPED"),
         "operating_mode": req.operating_mode,
         "standalone_enabled": req.standalone_enabled,
         "standalone_target_rpm": req.standalone_target_rpm,
-        "local_enable_pin": req.local_enable_pin,
         "armed": req.armed,
         "fault_latched": req.fault_latched,
         "genuine_fault_active": req.genuine_fault_active,
@@ -1294,9 +1406,9 @@ def get_calibration(db: Database = Depends(get_db)):
         "heartbeat_timeout_sec": cal["heartbeat_timeout_sec"],
         "buzzer_active_high": cal.get("buzzer_active_high", settings.buzzer_active_high),
         "demo_speed_reduction_factor": cal.get("demo_speed_reduction_factor", 0.65),
-        "min_start_duty_pct": cal.get("min_start_duty_pct", 60),
-        "kickstart_duration_ms": cal.get("kickstart_duration_ms", 250),
-        "min_running_duty_pct": cal.get("min_running_duty_pct", 40),
+        "min_start_duty_pct": cal.get("min_start_duty_pct", 85),
+        "kickstart_duration_ms": cal.get("kickstart_duration_ms", 600),
+        "min_running_duty_pct": cal.get("min_running_duty_pct", 50),
         "max_running_duty_pct": cal.get("max_running_duty_pct", 95),
         "standalone_target_rpm": cal.get("standalone_target_rpm", 120.0),
         "redundant_sensors_json": cal.get("redundant_sensors_json") or {},

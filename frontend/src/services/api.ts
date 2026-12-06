@@ -123,6 +123,11 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ operating_mode }),
     }),
+  runOutputDiagnostic: (mode: 'DIGITAL_FULL' | 'PWM', duration_ms = 2500) =>
+    request<any>('/hardware/output-diagnostic', {
+      method: 'POST',
+      body: JSON.stringify({ mode, duration_ms }),
+    }),
 
   sendCommand: (payload: {
     cmd: string;

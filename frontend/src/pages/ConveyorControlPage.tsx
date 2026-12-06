@@ -43,7 +43,8 @@ export const ConveyorControlPage: React.FC<ConveyorControlPageProps> = ({
   const sysState = liveState?.system_state || liveState?.telemetry?.system_state || (hwConnected ? 'STOPPED' : 'DISCONNECTED');
   const stopConf = liveState?.stop_confirmation;
   const mode = simActive ? 'SIMULATION' : 'HARDWARE';
-  const canStart = simActive ? !faultLatched : (hwConnected && !faultLatched && opMode === 'WEBSITE_CONTROLLED' && hwArmed);
+  const canStart = simActive ? !faultLatched : (hwConnected && !faultLatched && (opMode === 'STANDALONE' || hwArmed));
+  const diagActive = Boolean(liveState?.motor_startup_diagnostics?.diag_active);
 
   const handleModeSwitch = async (nextMode: 'STANDALONE' | 'WEBSITE_CONTROLLED') => {
     try {
@@ -104,6 +105,21 @@ export const ConveyorControlPage: React.FC<ConveyorControlPageProps> = ({
     await api.disconnectSerial();
     setAckBanner({ status: 'DISCONNECTED', detail: 'ESP32 serial connection closed.' });
     onRefresh();
+  };
+
+  const handleOutputDiag = async (diagMode: 'DIGITAL_FULL' | 'PWM') => {
+    try {
+      const res = await api.runOutputDiagnostic(diagMode, 2500);
+      setAckBanner({
+        status: res.status || (res.accepted ? 'OK' : 'REJECTED'),
+        detail: res.detail || `Started bounded 2.5s ${diagMode} diagnostic`,
+        cmd_id: res.cmd_id,
+      });
+      loadPortsAndLogs();
+      onRefresh();
+    } catch (e: any) {
+      setAckBanner({ status: 'ERROR', detail: e.message });
+    }
   };
 
   return (
@@ -269,7 +285,7 @@ export const ConveyorControlPage: React.FC<ConveyorControlPageProps> = ({
           )}
           {!simActive && hwConnected && opMode === 'STANDALONE' && !faultLatched && (
             <div className="text-xs text-indigo-800 dark:text-indigo-200 bg-indigo-50 dark:bg-indigo-500/15 border border-indigo-200 dark:border-indigo-500/30 px-3 py-2 rounded-lg">
-              ESP32 is in <strong>STANDALONE Mode</strong> (Local Enable: {standaloneEnabled ? 'ACTIVE' : 'STOPPED'}). Press the onboard <strong>BOOT (GPIO0)</strong> button to start/stop locally without website commands, or click <strong>Mode: STANDALONE</strong> in Step 1 to switch to <strong>WEBSITE_CONTROLLED</strong>.
+              ESP32 is in <strong>STANDALONE Mode</strong> (Status: {standaloneEnabled ? 'RUNNING' : 'STOPPED'}). You can run <strong>Start Motor</strong> or bounded hardware diagnostics directly, or switch to <strong>WEBSITE_CONTROLLED</strong> in Step 1 for heartbeat &amp; 4-scenario demo testing.
             </div>
           )}
           {!simActive && hwConnected && opMode === 'WEBSITE_CONTROLLED' && !hwArmed && !faultLatched && (
@@ -291,9 +307,31 @@ export const ConveyorControlPage: React.FC<ConveyorControlPageProps> = ({
               Live hardware pin states, calibrated vs applied LEDC PWM duty, Hall pulses, and exact ESP32 ACK/NACK or shutdown reasons.
             </p>
           </div>
-          <span className={liveState?.motor_startup_diagnostics?.pwm_initialized !== false ? 'pill-green' : 'pill-red'}>
-            {liveState?.motor_startup_diagnostics?.pwm_initialized !== false ? 'LEDC PWM READY' : 'PWM INIT FAILED'}
-          </span>
+          <div className="flex flex-wrap items-center gap-2">
+            {!simActive && (
+              <>
+                <button
+                  disabled={!hwConnected || faultLatched || diagActive || (opMode === 'WEBSITE_CONTROLLED' && !hwArmed)}
+                  onClick={() => handleOutputDiag('DIGITAL_FULL')}
+                  className="px-2.5 py-1 rounded-md border border-indigo-300 dark:border-indigo-700 bg-indigo-50 dark:bg-indigo-950/50 text-indigo-800 dark:text-indigo-200 text-xs font-semibold disabled:opacity-40"
+                  title="Run a bounded 2.5s pure digital HIGH test on RPWM GPIO25 with all fault protections active"
+                >
+                  Test Digital HIGH (2.5s)
+                </button>
+                <button
+                  disabled={!hwConnected || faultLatched || diagActive || (opMode === 'WEBSITE_CONTROLLED' && !hwArmed)}
+                  onClick={() => handleOutputDiag('PWM')}
+                  className="px-2.5 py-1 rounded-md border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 text-slate-800 dark:text-zinc-200 text-xs font-semibold disabled:opacity-40"
+                  title="Run a bounded 2.5s 1 kHz LEDC PWM kickstart + steady test on RPWM GPIO25"
+                >
+                  Test PWM 1 kHz (2.5s)
+                </button>
+              </>
+            )}
+            <span className={liveState?.motor_startup_diagnostics?.pwm_initialized !== false ? 'pill-green' : 'pill-red'}>
+              {liveState?.motor_startup_diagnostics?.pwm_initialized !== false ? 'LEDC PWM READY' : 'PWM INIT FAILED'}
+            </span>
+          </div>
         </div>
 
         {(() => {
@@ -303,15 +341,16 @@ export const ConveyorControlPage: React.FC<ConveyorControlPageProps> = ({
             liveState?.command_acknowledgement?.detail ||
             d?.last_ack_detail ||
             '—';
+          const outDiag = d?.last_output_diagnostic;
           return (
             <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5 text-xs">
               {[
                 ['ESP32 Mode', d?.operating_mode || opMode],
-                ['Local / HW Auth', opMode === 'STANDALONE' ? (standaloneEnabled ? 'LOCAL ENABLED' : 'LOCAL STOPPED') : (d?.hardware_armed ? 'HW ARMED' : 'DISARMED')],
+                ['Drive Output', d ? `${d.drive_output_mode || 'STOPPED'} (${d.ledc_actual_freq_hz ?? 0} Hz)` : 'STOPPED'],
                 ['Target / Actual RPM', d ? `${d.target_rpm.toFixed(1)} / ${d.actual_rpm.toFixed(1)}` : '0.0 / 0.0'],
                 ['Calc / Applied PWM', d ? `${d.calculated_pwm_duty}% / ${d.applied_pwm_duty}%` : '0% / 0%'],
-                ['BTS7960 R_EN / L_EN', d ? `${d.r_en_state ? 'HIGH' : 'LOW'} / ${d.l_en_state ? 'HIGH' : 'LOW'}` : 'LOW / LOW'],
-                ['Hall Pulses', d ? String(d.hall_pulse_count) : '0'],
+                ['BTS7960 EN / LPWM', d ? `${d.r_en_state ? 'H' : 'L'}/${d.l_en_state ? 'H' : 'L'} · L:${d.lpwm_state ? 'H' : 'L'}` : 'L/L · L:L'],
+                ['Hall GPIO32 / Delta', d ? `${d.hall_pin_state ? 'MAG' : 'OPEN'} · Δ${d.last_run_hall_delta ?? 0}` : 'OPEN · Δ0'],
               ].map(([label, val]) => (
                 <div key={label} className="p-2.5 rounded-lg bg-slate-50 dark:bg-zinc-900 border border-slate-200/70 dark:border-zinc-800">
                   <div className="text-[10px] uppercase tracking-wider text-slate-400">{label}</div>
@@ -328,6 +367,18 @@ export const ConveyorControlPage: React.FC<ConveyorControlPageProps> = ({
                   {d?.motor_shutdown_reason || liveState?.telemetry?.fault_reason || 'NONE'}
                 </div>
               </div>
+              {(d?.last_diag_conclusion && d.last_diag_conclusion !== 'NONE') || outDiag ? (
+                <div className="col-span-2 sm:col-span-3 lg:col-span-6 p-2.5 rounded-lg bg-indigo-50/60 dark:bg-indigo-950/30 border border-indigo-200/80 dark:border-indigo-800/60 flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="text-[10px] uppercase tracking-wider text-indigo-600 dark:text-indigo-300 font-semibold">
+                      Latest Digital vs PWM Hardware Diagnostic Result
+                    </div>
+                    <div className="font-mono font-semibold text-slate-900 dark:text-white mt-0.5">
+                      {outDiag?.conclusion || d?.last_diag_conclusion} · Mode: {outDiag?.mode || '—'} · Hall Δ: {outDiag?.hall_delta ?? d?.last_run_hall_delta ?? 0} · Max RPM: {outDiag?.max_rpm ?? d?.last_run_max_rpm ?? 0} · Peak Vib: {outDiag?.peak_vib_rms ?? d?.last_run_peak_vib ?? 0}
+                    </div>
+                  </div>
+                </div>
+              ) : null}
             </div>
           );
         })()}

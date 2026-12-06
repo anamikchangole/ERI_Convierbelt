@@ -111,10 +111,7 @@ void loop() {
     motorController.getThresholds().maxVibrationRms
   );
 
-  // 3. Poll deliberate local operator button (onboard BOOT GPIO0 after startup settle)
-  motorController.pollLocalEnableButton(sensorManager);
-
-  // 4. Autonomous local hardware fault evaluation + offline incident capture + 4s demo timer
+  // 3. Autonomous local hardware fault evaluation + offline incident capture + 4s demo timer
   motorController.evaluateProtection(sensorManager);
 
   // 5. Emit periodic structured JSON telemetry at 5 Hz and sync queued offline incidents

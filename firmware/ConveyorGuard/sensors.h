@@ -104,6 +104,8 @@ struct SensorTelemetry {
   // A3144 Digital Hall Sensor (GPIO32 falling-edge ISR, 1 pulse/rev)
   float actualRpm = 0.0f;
   uint32_t pulseCount = 0;
+  bool hallPinState = false; // Live GPIO32 active-LOW magnet state (true = magnet aligned)
+  uint32_t hallLastPulseAgeMs = 0;
   bool hallOperationEstablished = false;
   SensorStatus hallStatus = SENSOR_HEALTHY;
 
@@ -122,7 +124,7 @@ public:
     _pulsesPerRev = max((uint8_t)1, pulsesPerRev);
 
     Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL);
-    Wire.setClock(400000);
+    Wire.setClock(I2C_BUS_CLOCK_HZ);
     Wire.setTimeOut(50);
 
     initMPU6500();
@@ -492,15 +494,30 @@ private:
       _data.mpuConfigValid = false;
       return false;
     }
-    _data.mpuPwrMgmt1Reg = pwr;
-    _data.mpuAccelConfigReg = cfg;
-    _data.mpuAccelRangeG = accelRangeGFromReg(cfg);
     if ((pwr & 0x40) != 0 || (cfg & 0x18) != MPU_EXPECTED_ACCEL_CONFIG) {
+      // Confirm on immediate 2nd readback to reject single-byte I2C EMI glitches during motor turn-on
+      delayMicroseconds(250);
+      uint8_t pwr2 = 0xFF, cfg2 = 0xFF;
+      if (readRegisters(I2C_ADDR_MPU6500, 0x6B, 1, &pwr2) &&
+          readRegisters(I2C_ADDR_MPU6500, 0x1C, 1, &cfg2) &&
+          (pwr2 & 0x40) == 0 && (cfg2 & 0x18) == MPU_EXPECTED_ACCEL_CONFIG) {
+        _data.mpuPwrMgmt1Reg = pwr2;
+        _data.mpuAccelConfigReg = cfg2;
+        _data.mpuAccelRangeG = accelRangeGFromReg(cfg2);
+        _data.mpuConfigValid = true;
+        return true;
+      }
+      _data.mpuPwrMgmt1Reg = pwr;
+      _data.mpuAccelConfigReg = cfg;
+      _data.mpuAccelRangeG = accelRangeGFromReg(cfg);
       resetOrMismatch = true;
       _data.mpuConfigValid = false;
       _data.mpuConfigMismatch = ((cfg & 0x18) != MPU_EXPECTED_ACCEL_CONFIG);
       return false;
     }
+    _data.mpuPwrMgmt1Reg = pwr;
+    _data.mpuAccelConfigReg = cfg;
+    _data.mpuAccelRangeG = accelRangeGFromReg(cfg);
     _data.mpuConfigValid = true;
     return true;
   }
@@ -826,6 +843,8 @@ private:
     uint32_t intervalUs = 0;
     bool newPulse = false;
 
+    _data.hallPinState = (digitalRead(PIN_HALL_SENSOR) == LOW);
+
     noInterrupts();
     intervalUs = _isrPulseIntervalUs;
     _data.pulseCount = _isrPulseCount;
@@ -837,11 +856,12 @@ private:
       _lastPulseSeenMs = now;
       _hallMissingStartMs = 0;
     }
+    _data.hallLastPulseAgeMs = (_lastPulseSeenMs > 0) ? (uint32_t)(now - _lastPulseSeenMs) : 0;
 
     unsigned long zeroTimeoutMs = computeHallZeroTimeoutMs(minRpm, _pulsesPerRev);
     if (_lastPulseSeenMs == 0 || (now - _lastPulseSeenMs) > zeroTimeoutMs) {
       _data.actualRpm = 0.0f;
-      if (commandedRpm > 25.0f && _data.vibrationRms > 0.05f) {
+      if (commandedRpm > 25.0f && _data.vibrationRms >= MOTION_VERIFY_VIB_RMS) {
         if (_hallMissingStartMs == 0) _hallMissingStartMs = now;
         if (now - _hallMissingStartMs > (zeroTimeoutMs + 1000UL)) {
           _data.hallStatus = SENSOR_STALE;

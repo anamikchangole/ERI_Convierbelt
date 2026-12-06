@@ -1097,18 +1097,27 @@ def test_standalone_operating_mode_protections_and_mode_switching():
             assert standalone_run["indicators"]["green_run"] is True
             assert standalone_run["indicators"]["buzzer"] is False
 
-            # 2. Remote ARM_HARDWARE, START_MOTOR, and HARDWARE_DEMO are rejected while ESP32 is in STANDALONE mode
+            # 2. Remote ARM_HARDWARE and HARDWARE_DEMO are rejected while ESP32 is in STANDALONE mode,
+            #    while explicit START_MOTOR in STANDALONE succeeds cleanly without ARM_HARDWARE/HEARTBEAT
             arm_blocked = client.post("/api/hardware/arm", json={"armed": True}).json()
             assert arm_blocked["accepted"] is False
             assert "standalone" in arm_blocked["detail"].lower()
 
-            start_blocked = client.post("/api/control/command", json={
+            demo_blocked = client.post("/api/simulation/start", json={
+                "mode": "HARDWARE_DEMO",
+                "scenario": "MECHANICAL_FAULT",
+                "arm_hardware": True,
+            }).json()
+            assert demo_blocked["accepted"] is False
+            assert "standalone" in demo_blocked["detail"].lower()
+
+            start_ok = client.post("/api/control/command", json={
                 "cmd": "START_MOTOR",
-                "target_rpm": 100.0,
+                "target_rpm": 110.0,
                 "mode": "HARDWARE",
             }).json()
-            assert start_blocked["accepted"] is False
-            assert "standalone" in start_blocked["detail"].lower()
+            assert start_ok["status"] == "OK"
+            assert any(c["cmd"] == "START_MOTOR" for c in sent)
 
             # 3. Genuine overtemperature in STANDALONE mode still triggers protective EMERGENCY_FAULT & buzzer
             sent.clear()
@@ -1505,5 +1514,120 @@ def test_offline_incident_recording_sync_ack_dedup_reports_and_xai():
                 and c["params"].get("offline_incident_id") == serial_packet["offline_incident_id"]
                 for c in sent
             )
+    finally:
+        _teardown_mock_esp32()
+
+
+def test_output_diagnostic_and_hall_vs_stall_distinction():
+    sent = _setup_mock_esp32(connected=True)
+    try:
+        with TestClient(app) as client:
+            client.post("/api/system/reset-all")
+            client.post("/api/telemetry/ingest", json=_hw_packet(
+                operating_mode="STANDALONE",
+                standalone_enabled=False,
+                armed=False,
+                commanded_rpm=0.0,
+                actual_rpm=0.0,
+                pwm_duty=0,
+                motor_status="STOPPED",
+                system_state="STOPPED",
+                drive_output_mode="STOPPED",
+                ledc_actual_freq_hz=1000,
+                hall_pin_state=False,
+            ))
+
+            # 1. Bounded DIGITAL_FULL diagnostic allowed in STANDALONE; out-of-range duration rejected
+            bad_dur = client.post("/api/hardware/output-diagnostic", json={"mode": "DIGITAL_FULL", "duration_ms": 5000})
+            assert bad_dur.status_code == 422
+
+            diag_digital = client.post("/api/hardware/output-diagnostic", json={"mode": "DIGITAL_FULL", "duration_ms": 2500}).json()
+            assert diag_digital["status"] == "OK"
+            assert any(
+                c["cmd"] == "START_OUTPUT_DIAGNOSTIC"
+                and c["params"].get("mode") == "DIGITAL_FULL"
+                and c["params"].get("duration_ms") == 2500
+                for c in sent
+            )
+
+            # 2. Switch to WEBSITE_CONTROLLED -> disarmed diagnostic rejected
+            sent.clear()
+            client.post("/api/hardware/mode", json={"operating_mode": "WEBSITE_CONTROLLED"})
+            client.post("/api/telemetry/ingest", json=_hw_packet(
+                operating_mode="WEBSITE_CONTROLLED",
+                armed=False,
+                motor_status="STOPPED",
+                system_state="STOPPED",
+            ))
+            diag_disarmed = client.post("/api/hardware/output-diagnostic", json={"mode": "PWM", "duration_ms": 2000}).json()
+            assert diag_disarmed["accepted"] is False
+            assert "arm" in diag_disarmed["detail"].lower()
+
+            # Arm and run PWM diagnostic
+            client.post("/api/hardware/arm", json={"armed": True})
+            diag_pwm = client.post("/api/hardware/output-diagnostic", json={"mode": "PWM", "duration_ms": 2000}).json()
+            assert diag_pwm["status"] == "OK"
+
+            # 3. Diagnostic serial packets populate live latest_state motor_startup_diagnostics
+            runtime._handle_diagnostic_event({
+                "type": "startup_diagnostic",
+                "phase": "START",
+                "trigger": "OUTPUT_DIAGNOSTIC",
+                "drive_output_mode": "PWM",
+                "pwm_freq_hz": 1000,
+                "applied_pwm_pct": 85,
+            })
+            runtime._handle_diagnostic_event({
+                "type": "diagnostic_report",
+                "mode": "PWM",
+                "reason": "OUTPUT_DIAGNOSTIC_COMPLETE",
+                "hall_delta": 0,
+                "max_rpm": 0.0,
+                "peak_vib_rms": 0.22,
+                "conclusion": "VIBRATION_ACTIVE_HALL_PULSES_ZERO",
+            })
+            state_now = client.get("/api/state").json()["live"]
+            assert state_now["motor_startup_diagnostics"]["last_startup_diagnostic"]["pwm_freq_hz"] == 1000
+            assert state_now["motor_startup_diagnostics"]["last_output_diagnostic"]["conclusion"] == "VIBRATION_ACTIVE_HALL_PULSES_ZERO"
+
+            # 4. ZERO_HALL_FEEDBACK_OR_NON_ROTATION and HALL_FEEDBACK_MISSING_MOTOR_ACTIVE
+            #    must NOT be mislabeled as Mechanical Fault (confirmed stall)
+            zero_hall_state = client.post("/api/telemetry/ingest", json=_hw_packet(
+                operating_mode="STANDALONE",
+                motor_status="FAULT_LATCHED",
+                system_state="FAULT_LATCHED",
+                genuine_fault_active=True,
+                fault_latched=True,
+                fault_reason="ZERO_HALL_FEEDBACK_OR_NON_ROTATION",
+                hall_pulse_count=0,
+                vibration_rms=0.04,
+            )).json()
+            assert zero_hall_state["operational_state"] == "SENSOR_FAULT"
+            assert zero_hall_state["active_incident"]["category"] == "Sensor / Drive Unconfirmed"
+
+            off_missing_hall = client.post("/api/incidents/sync-offline", json={
+                "type": "offline_incident",
+                "device_id": settings.device_id,
+                "offline_incident_id": f"{settings.device_id}:OFF-10-1",
+                "fault_reason": "HALL_FEEDBACK_MISSING_MOTOR_ACTIVE",
+                "fault_class": "SENSOR_FAULT",
+                "operating_mode": "STANDALONE",
+                "system_state": "FAULT_LATCHED",
+                "motor_status": "STOPPED",
+                "motor_was_running": True,
+                "boot_epoch": 10,
+                "uptime_ms": 9500,
+                "readings": {
+                    "commanded_rpm": 120.0,
+                    "actual_rpm": 0.0,
+                    "pwm_duty": 74,
+                    "vibration_rms": 0.35,
+                    "temperature_1": 31.2,
+                    "temperature_2": 30.8,
+                    "hall_pulse_count": 0,
+                },
+            }).json()
+            assert off_missing_hall["status"] == "synced"
+            assert off_missing_hall["category"] == "Sensor Fault"
     finally:
         _teardown_mock_esp32()

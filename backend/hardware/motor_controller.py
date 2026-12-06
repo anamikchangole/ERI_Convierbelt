@@ -19,6 +19,7 @@ class MotorController:
         "EMERGENCY_FAULT",
         "SET_CALIBRATION",
         "SET_OPERATING_MODE",
+        "START_OUTPUT_DIAGNOSTIC",
         "HEARTBEAT",
         "ARM_HARDWARE",
         "START_DEMO",
@@ -118,7 +119,7 @@ class MotorController:
                 "detail": "Cannot execute motor command while ESP32 is disconnected",
             }
 
-        if cmd in ("START_MOTOR", "START_DEMO") or (cmd == "ARM_HARDWARE" and bool(params.get("armed", True))):
+        if cmd == "START_DEMO" or (cmd == "ARM_HARDWARE" and bool(params.get("armed", True))):
             if self.operating_mode_confirmed and self.last_known_operating_mode == "STANDALONE":
                 return {
                     "accepted": False,
@@ -136,6 +137,37 @@ class MotorController:
                 }
             params["operating_mode"] = op_mode
 
+        if cmd == "START_OUTPUT_DIAGNOSTIC":
+            if self.last_known_fault_latched:
+                return {
+                    "accepted": False,
+                    "status": "REJECTED",
+                    "detail": "Fault is latched. Authorized RESET_FAULT required before running output diagnostic.",
+                }
+            in_standalone = self.operating_mode_confirmed and self.last_known_operating_mode == "STANDALONE"
+            if not in_standalone and not self.last_known_armed:
+                return {
+                    "accepted": False,
+                    "status": "REJECTED",
+                    "detail": "Hardware is not armed. Explicit ARM_HARDWARE required before diagnostic in WEBSITE_CONTROLLED mode.",
+                }
+            diag_mode = str(params.get("mode", "DIGITAL_FULL")).upper()
+            if diag_mode not in ("DIGITAL_FULL", "PWM"):
+                return {
+                    "accepted": False,
+                    "status": "REJECTED",
+                    "detail": f"Invalid diagnostic mode '{diag_mode}'. Expected DIGITAL_FULL or PWM.",
+                }
+            dur_ms = int(params.get("duration_ms", 2500))
+            if dur_ms < 500 or dur_ms > 3000:
+                return {
+                    "accepted": False,
+                    "status": "REJECTED",
+                    "detail": f"Diagnostic duration {dur_ms} ms outside bounded safety limit [500, 3000].",
+                }
+            params["mode"] = diag_mode
+            params["duration_ms"] = dur_ms
+
         if cmd in ("START_MOTOR", "SET_SPEED"):
             if self.last_known_fault_latched:
                 return {
@@ -143,7 +175,8 @@ class MotorController:
                     "status": "REJECTED",
                     "detail": "Fault is latched. Authorized RESET_FAULT required before starting motor.",
                 }
-            if cmd == "START_MOTOR" and not self.last_known_armed:
+            in_standalone = self.operating_mode_confirmed and self.last_known_operating_mode == "STANDALONE"
+            if cmd == "START_MOTOR" and not in_standalone and not self.last_known_armed:
                 return {
                     "accepted": False,
                     "status": "REJECTED",

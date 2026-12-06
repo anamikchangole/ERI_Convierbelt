@@ -36,6 +36,7 @@ class CyberSecurityMonitor:
         "EMERGENCY_FAULT",
         "SET_CALIBRATION",
         "SET_OPERATING_MODE",
+        "START_OUTPUT_DIAGNOSTIC",
         "HEARTBEAT",
         "ARM_HARDWARE",
         "START_DEMO",

@@ -73,9 +73,9 @@ export const SettingsPage: React.FC = () => {
     heartbeat_timeout_sec: 5.0,
     buzzer_active_high: true,
     demo_speed_reduction_factor: 0.65,
-    min_start_duty_pct: 60,
-    kickstart_duration_ms: 250,
-    min_running_duty_pct: 40,
+    min_start_duty_pct: 85,
+    kickstart_duration_ms: 600,
+    min_running_duty_pct: 50,
     max_running_duty_pct: 95,
     standalone_target_rpm: 120,
     redundant_sensors_json: {
@@ -639,9 +639,9 @@ export const SettingsPage: React.FC = () => {
                         <td className="py-3 px-4 font-mono">ratio</td>
                       </tr>
                       {[
-                        { tag: 'MIN_START_DUTY', desc: 'Breakaway Kickstart Duty (25–95%)', key: 'min_start_duty_pct', def: 60, min: 25, max: 95, step: 5, unit: '%' },
-                        { tag: 'KICKSTART_MS', desc: 'Kickstart Breakaway Duration (0–600 ms)', key: 'kickstart_duration_ms', def: 250, min: 0, max: 600, step: 50, unit: 'ms' },
-                        { tag: 'MIN_RUN_DUTY', desc: 'Calibrated Minimum Running Duty (20–85%)', key: 'min_running_duty_pct', def: 40, min: 20, max: 85, step: 5, unit: '%' },
+                        { tag: 'MIN_START_DUTY', desc: 'Breakaway Kickstart Duty (25–95%)', key: 'min_start_duty_pct', def: 85, min: 25, max: 95, step: 5, unit: '%' },
+                        { tag: 'KICKSTART_MS', desc: 'Kickstart Breakaway Duration (0–1000 ms)', key: 'kickstart_duration_ms', def: 600, min: 0, max: 1000, step: 50, unit: 'ms' },
+                        { tag: 'MIN_RUN_DUTY', desc: 'Calibrated Minimum Running Duty (20–85%)', key: 'min_running_duty_pct', def: 50, min: 20, max: 85, step: 5, unit: '%' },
                         { tag: 'MAX_RUN_DUTY', desc: 'Calibrated Maximum Running Duty (40–100%)', key: 'max_running_duty_pct', def: 95, min: 40, max: 100, step: 5, unit: '%' },
                         { tag: 'STANDALONE_RPM', desc: 'Default Standalone Continuous Speed (20–250 RPM)', key: 'standalone_target_rpm', def: 120, min: 20, max: 250, step: 5, unit: 'RPM' },
                       ].map((row) => (

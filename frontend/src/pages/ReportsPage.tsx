@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Download, FilePlus } from 'lucide-react';
 import { SectionGuide } from '../components/SectionGuide';
-import { api } from '../services/api';
+import { api, apiUrl } from '../services/api';
 
 export const ReportsPage: React.FC = () => {
   const [reports, setReports] = useState<any[]>([]);
@@ -94,7 +94,7 @@ export const ReportsPage: React.FC = () => {
                   <td className="py-2.5 px-3 text-slate-500">{new Date(r.created_at).toLocaleString()}</td>
                   <td className="py-2.5 px-3">
                     <a
-                      href={`/api/reports/download/${r.report_id}`}
+                      href={apiUrl(`/reports/download/${r.report_id}`)}
                       target="_blank"
                       rel="noreferrer"
                       className="scada-btn-secondary py-1 px-2.5"

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { api } from '../services/api';
+import { api, getLiveWsUrl } from '../services/api';
 import { ChartPoint, LiveState } from '../types/conveyor';
 
 export function useLiveStream(maxBuffer = 180) {
@@ -100,8 +100,7 @@ export function useLiveStream(maxBuffer = 180) {
     let unmounted = false;
 
     const connectWs = () => {
-      const proto = window.location.protocol === 'https:' ? 'wss' : 'ws';
-      const wsUrl = `${proto}://${window.location.host}/ws/live`;
+      const wsUrl = getLiveWsUrl();
       const ws = new WebSocket(wsUrl);
       wsRef.current = ws;
 

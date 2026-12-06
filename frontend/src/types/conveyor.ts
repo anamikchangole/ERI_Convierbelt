@@ -17,9 +17,6 @@ export interface TelemetryPayload {
   uptime_ms: number;
   commanded_rpm: number;
   actual_rpm: number;
-  motor_current: number;
-  motor_voltage: number;
-  motor_power: number;
   temperature: number;
   vibration_rms: number;
   acceleration_x: number;
@@ -31,7 +28,6 @@ export interface TelemetryPayload {
   fault_latched: boolean;
   fault_reason?: string;
   heartbeat_age_ms?: number;
-  shunt_ohms?: number;
 }
 
 export interface SensorDiagnostic {
@@ -169,9 +165,6 @@ export interface ChartPoint {
   time: string;
   commanded_rpm: number;
   actual_rpm: number;
-  motor_current: number;
-  motor_voltage: number;
-  motor_power: number;
   temperature: number;
   vibration_rms: number;
   acceleration_x: number;

@@ -44,7 +44,7 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
 
   const barData = history.slice(-8).map((pt, idx) => ({
     slot: pt.time.slice(-5) || `T${idx + 1}`,
-    power: Number(pt.motor_power.toFixed(2)),
+    rpm: Number(pt.actual_rpm.toFixed(1)),
   }));
 
   const probs = liveState?.ai_prediction?.probabilities;
@@ -139,32 +139,33 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
             </div>
           </div>
 
-          {/* Card 2: Electricity Used */}
+          {/* Card 2: Vibration & Shake */}
           <div className="bento-card p-5 flex flex-col justify-between min-h-[156px]">
             <div className="flex items-center justify-between">
-              <span className="text-xs font-medium text-slate-500 dark:text-zinc-400">{tr('motorCurrent')}</span>
-              <button onClick={() => onNavigate('live')} className="circle-arrow-light" title="See Current Graph">
+              <span className="text-xs font-medium text-slate-500 dark:text-zinc-400">Vibration (MPU6050)</span>
+              <button onClick={() => onNavigate('live')} className="circle-arrow-light" title="See Vibration Graph">
                 <ArrowUpRight className="w-3.5 h-3.5" />
               </button>
             </div>
             <div>
               <div className="flex items-baseline gap-2.5 flex-wrap">
-                <span className="scada-value">{hasTelemetry ? `${t!.motor_current.toFixed(2)} A` : '0.00 A'}</span>
+                <span className="scada-value">{hasTelemetry ? `${t!.vibration_rms.toFixed(2)}` : '0.00'}</span>
+                <span className="text-xs font-semibold text-slate-400 dark:text-zinc-500">m/s²</span>
                 {hasTelemetry && (
-                  <span className={t!.motor_current > 2.2 ? 'pill-red' : 'pill-green'}>
-                    {t!.motor_voltage.toFixed(1)} V
+                  <span className={t!.vibration_rms > 1.2 ? 'pill-red' : 'pill-green'}>
+                    {t!.vibration_rms > 1.2 ? 'High Shake' : 'Smooth'}
                   </span>
                 )}
               </div>
               <div className="text-[11px] text-slate-400 dark:text-zinc-500 mt-2">
                 {hasTelemetry
-                  ? `Power: ${t!.motor_power.toFixed(2)} Watts`
-                  : 'High Amps means the motor is working too hard or jammed.'}
+                  ? `Lateral X ${t!.acceleration_x.toFixed(2)} · Y ${t!.acceleration_y.toFixed(2)} m/s²`
+                  : 'High vibration indicates loose parts, imbalance, or bearing wear.'}
               </div>
             </div>
           </div>
 
-          {/* Card 3: Heat & Shake */}
+          {/* Card 3: Temperature */}
           <div className="bento-card p-5 flex flex-col justify-between min-h-[156px]">
             <div className="flex items-center justify-between">
               <span className="text-xs font-medium text-slate-500 dark:text-zinc-400">{tr('temperature')}</span>
@@ -176,15 +177,15 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
               <div className="flex items-baseline gap-2.5 flex-wrap">
                 <span className="scada-value">{hasTelemetry ? formatTemp(t!.temperature) : formatTemp(0)}</span>
                 {hasTelemetry && (
-                  <span className={t!.vibration_rms > 1.2 ? 'pill-red' : 'pill-green'}>
-                    Shake {t!.vibration_rms.toFixed(2)}
+                  <span className={t!.temperature > 60 ? 'pill-red' : 'pill-green'}>
+                    {t!.temperature > 60 ? 'Hot' : 'Normal'}
                   </span>
                 )}
               </div>
               <div className="text-[11px] text-slate-400 dark:text-zinc-500 mt-2">
                 {hasTelemetry
-                  ? 'Motor heat & vibration sensor'
-                  : 'Shows if the motor is overheating or shaking.'}
+                  ? 'DS18B20 motor housing probe'
+                  : 'Shows if the motor housing is overheating.'}
               </div>
             </div>
           </div>
@@ -217,13 +218,13 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
           </div>
         </div>
 
-        {/* Right 7 cols: Power Graph */}
+        {/* Right 7 cols: Speed Trend Graph */}
         <div className="lg:col-span-7 bento-card p-6 flex flex-col justify-between">
           <div className="flex items-center justify-between mb-3">
             <div>
-              <h2 className="text-base font-bold text-[#18181B] dark:text-white">{tr('motorPowerTrend')}</h2>
+              <h2 className="text-base font-bold text-[#18181B] dark:text-white">Measured Belt Speed Trend (RPM)</h2>
               <p className="text-[11px] text-slate-400 dark:text-zinc-500">
-                Shows how much electrical power (Watts) the motor is using over the last few readings.
+                Shows actual conveyor shaft speed (RPM) over the last few readings.
               </p>
             </div>
             <button onClick={() => onNavigate('live')} className="circle-arrow-dark" title="All Live Charts">
@@ -252,7 +253,7 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
                     itemStyle={{ color: '#ffffff' }}
                     labelStyle={{ display: 'none' }}
                   />
-                  <Bar dataKey="power" fill="#4F39F6" radius={[10, 10, 10, 10]} isAnimationActive={false} />
+                  <Bar dataKey="rpm" fill="#4F39F6" radius={[10, 10, 10, 10]} isAnimationActive={false} />
                 </BarChart>
               </ResponsiveContainer>
             </div>

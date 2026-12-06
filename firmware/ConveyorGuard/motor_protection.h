@@ -22,9 +22,6 @@ inline const char* motorStateStr(MotorState s) {
 
 struct ProtectionThresholds {
   float maxRpm = DEFAULT_MAX_MOTOR_RPM;
-  float maxCurrentA = DEFAULT_MAX_CURRENT_A;
-  float maxVoltageV = DEFAULT_MAX_VOLTAGE_V;
-  float minVoltageV = DEFAULT_MIN_VOLTAGE_V;
   float maxTempC = DEFAULT_MAX_TEMP_C;
   float maxVibrationRms = DEFAULT_MAX_VIBRATION_RMS;
   uint32_t stallTimeoutMs = DEFAULT_STALL_TIMEOUT_MS;
@@ -106,7 +103,6 @@ public:
     _pwmDutyPct = rpmToPwmPct(targetRpm);
     _motorState = MOTOR_RUNNING;
     _stallStartMs = 0;
-    _overcurrentStartMs = 0;
     _motorStartMs = millis();
     applyOutputs();
     return true;
@@ -138,7 +134,6 @@ public:
       _motorState = MOTOR_STOPPED;
     }
     _stallStartMs = 0;
-    _overcurrentStartMs = 0;
     (void)reason;
     applyOutputs();
   }
@@ -155,7 +150,7 @@ public:
   // Authorized reset clears latched fault ONLY; motor remains stopped until separate START command.
   bool resetFault(const SensorTelemetry& sensors, String& rejectReason) {
     // Check if critical hardware sensors are completely failed at startup/reset
-    if (sensors.ina226Status == SENSOR_INIT_FAILED &&
+    if (sensors.ds18b20Status == SENSOR_INIT_FAILED &&
         sensors.mpu6050Status == SENSOR_INIT_FAILED) {
       rejectReason = "CRITICAL_SENSORS_UNAVAILABLE";
       return false;
@@ -197,8 +192,8 @@ public:
 
     // 2. Startup / critical sensor health check when motor is running
     if (_motorState == MOTOR_RUNNING) {
-      if (s.ina226Status == SENSOR_DISCONNECTED || s.ina226Status == SENSOR_INIT_FAILED) {
-        latchFault("SENSOR_FAILURE_INA226");
+      if (s.mpu6050Status == SENSOR_DISCONNECTED || s.mpu6050Status == SENSOR_INIT_FAILED) {
+        latchFault("SENSOR_FAILURE_MPU6050");
         return;
       }
       if (s.ds18b20Status == SENSOR_DISCONNECTED || s.ds18b20Status == SENSOR_INIT_FAILED) {
@@ -207,29 +202,7 @@ public:
       }
     }
 
-    // 3. Overcurrent check (with transient inrush debounce)
-    if (s.ina226Status == SENSOR_HEALTHY) {
-      if (s.currentA > _thresholds.maxCurrentA) {
-        if (_overcurrentStartMs == 0) _overcurrentStartMs = now;
-        if (now - _overcurrentStartMs >= DEFAULT_OVERCURRENT_HOLD_MS) {
-          latchFault("LOCAL_OVERCURRENT_PROTECTION");
-          return;
-        }
-      } else {
-        _overcurrentStartMs = 0;
-      }
-
-      if (s.voltageV > _thresholds.maxVoltageV) {
-        latchFault("LOCAL_OVERVOLTAGE_PROTECTION");
-        return;
-      }
-      if (_motorState == MOTOR_RUNNING && (now - _motorStartMs > 1000UL) && s.voltageV < _thresholds.minVoltageV) {
-        latchFault("LOCAL_UNDERVOLTAGE_PROTECTION");
-        return;
-      }
-    }
-
-    // 4. Overtemperature check
+    // 3. Overtemperature check
     if (s.ds18b20Status == SENSOR_HEALTHY && s.temperatureC > _thresholds.maxTempC) {
       latchFault("LOCAL_OVERTEMPERATURE_PROTECTION");
       return;
@@ -280,7 +253,6 @@ private:
   unsigned long _lastHeartbeatMs = 0;
   unsigned long _motorStartMs = 0;
   unsigned long _stallStartMs = 0;
-  unsigned long _overcurrentStartMs = 0;
 
   int rpmToPwmPct(float rpm) const {
     float pct = (rpm / _thresholds.maxRpm) * 100.0f;

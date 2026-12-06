@@ -72,7 +72,6 @@ class SafetyEngine:
                 str(doc.get("_id", "")),
                 str(doc.get("timestamp", "")),
                 str(doc.get("actual_rpm", "")),
-                str(doc.get("motor_current", "")),
                 str(doc.get("temperature", "")),
                 str(doc.get("vibration_rms", "")),
             ]
@@ -106,13 +105,6 @@ class SafetyEngine:
         source_mode = str(latest_doc.get("source_mode") or "HARDWARE")
         actual_rpm = float(latest_doc.get("actual_rpm", 0.0) or 0.0)
         commanded_rpm = float(latest_doc.get("commanded_rpm", actual_rpm) or 0.0)
-        motor_current = float(latest_doc.get("motor_current", 0.0) or 0.0)
-        motor_voltage = float(latest_doc.get("motor_voltage", 12.0 if (actual_rpm > 0 or motor_current > 0) else 0.0) or 0.0)
-        motor_power = float(
-            latest_doc.get("motor_power")
-            if latest_doc.get("motor_power") is not None
-            else round(motor_voltage * motor_current, 3)
-        )
         temperature = float(latest_doc.get("temperature", 0.0) or 0.0)
         vibration_rms = float(latest_doc.get("vibration_rms", 0.0) or 0.0)
         motor_status = str(
@@ -124,9 +116,6 @@ class SafetyEngine:
             "sequence": int(latest_doc.get("sequence", 0) or 0),
             "commanded_rpm": commanded_rpm,
             "actual_rpm": actual_rpm,
-            "motor_current": motor_current,
-            "motor_voltage": motor_voltage,
-            "motor_power": motor_power,
             "temperature": temperature,
             "vibration_rms": vibration_rms,
             "acceleration_x": float(latest_doc.get("acceleration_x", 0.0) or 0.0),
@@ -136,7 +125,7 @@ class SafetyEngine:
             "motor_status": motor_status,
             "fault_latched": bool(latest_doc.get("fault_latched", False)),
             "sensor_health": latest_doc.get("sensor_health")
-            or {"INA226": "HEALTHY", "MPU6050": "HEALTHY", "DS18B20": "HEALTHY", "A3144": "HEALTHY"},
+            or {"MPU6050": "HEALTHY", "DS18B20": "HEALTHY", "A3144": "HEALTHY"},
             "heartbeat_age_ms": int(latest_doc.get("heartbeat_age_ms", 200) or 200),
         }
 
@@ -251,7 +240,6 @@ class SafetyEngine:
             return {
                 "max_safe_rpm": settings.max_safe_rpm,
                 "min_safe_rpm": settings.min_safe_rpm,
-                "max_safe_current_a": settings.max_safe_current_a,
                 "max_safe_temp_c": settings.max_safe_temp_c,
                 "max_safe_vibration_rms": settings.max_safe_vibration_rms,
                 "redundant_sensors_json": {},
@@ -259,7 +247,6 @@ class SafetyEngine:
         return {
             "max_safe_rpm": cal.get("max_safe_rpm", settings.max_safe_rpm),
             "min_safe_rpm": cal.get("min_safe_rpm", settings.min_safe_rpm),
-            "max_safe_current_a": cal.get("max_safe_current_a", settings.max_safe_current_a),
             "max_safe_temp_c": cal.get("max_safe_temp_c", settings.max_safe_temp_c),
             "max_safe_vibration_rms": cal.get("max_safe_vibration_rms", settings.max_safe_vibration_rms),
             "redundant_sensors_json": cal.get("redundant_sensors_json") or {},
@@ -424,9 +411,6 @@ class SafetyEngine:
             snapshot = {
                 "commanded_rpm": telemetry.get("commanded_rpm", 0.0),
                 "actual_rpm": telemetry.get("actual_rpm", 0.0),
-                "motor_current": telemetry.get("motor_current", 0.0),
-                "motor_voltage": telemetry.get("motor_voltage", 0.0),
-                "motor_power": telemetry.get("motor_power", 0.0),
                 "temperature": telemetry.get("temperature", 0.0),
                 "vibration_rms": telemetry.get("vibration_rms", 0.0),
                 "pwm_duty": telemetry.get("pwm_duty", 0),
@@ -447,9 +431,6 @@ class SafetyEngine:
                 "commanded_rpm": float(telemetry.get("commanded_rpm", 0.0) or 0.0),
                 "actual_rpm": float(telemetry.get("actual_rpm", 0.0) or 0.0),
                 "rpm_deviation": feature_dict["rpm_deviation"],
-                "motor_current": float(telemetry.get("motor_current", 0.0) or 0.0),
-                "motor_voltage": float(telemetry.get("motor_voltage", 0.0) or 0.0),
-                "motor_power": float(telemetry.get("motor_power", 0.0) or 0.0),
                 "temperature": float(telemetry.get("temperature", 0.0) or 0.0),
                 "vibration_rms": float(telemetry.get("vibration_rms", 0.0) or 0.0),
                 "acceleration_x": float(telemetry.get("acceleration_x", 0.0) or 0.0),

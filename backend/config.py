@@ -67,11 +67,8 @@ class Settings(BaseSettings):
     device_id: str = "CONVEYOR-01"
     max_safe_rpm: float = 180.0
     min_safe_rpm: float = 20.0
-    max_safe_current_a: float = 3.5
     max_safe_temp_c: float = 65.0
     max_safe_vibration_rms: float = 1.8
-    ina226_shunt_resistance_ohms: float = 0.1
-    ina226_max_expected_current_a: float = 3.2
 
     # Directories
     datasets_dir: Path = BASE_DIR / "datasets"

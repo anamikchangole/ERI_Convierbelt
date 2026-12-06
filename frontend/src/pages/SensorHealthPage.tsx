@@ -5,7 +5,6 @@ import { LiveState } from '../types/conveyor';
 const HEADER_COLORS = ['bg-[#8BA3F8]', 'bg-[#F29F74]', 'bg-[#FCD36A]', 'bg-[#6BE08E]'];
 
 const FRIENDLY_NAMES: Record<string, string> = {
-  INA226: 'Electricity Sensor (Current & Voltage)',
   MPU6050: 'Shake & Vibration Sensor',
   DS18B20: 'Motor Heat Sensor (Temperature)',
   A3144: 'Speed Sensor (Magnet RPM)',
@@ -18,8 +17,8 @@ export const SensorHealthPage: React.FC<{ liveState: LiveState | null }> = ({ li
     <div className="space-y-5">
       <SectionGuide
         title="Sensor Health Check"
-        useText="Checks if each of the 4 physical sensors on the conveyor is plugged in, communicating properly, and sending realistic numbers (not broken or stuck)."
-        workingText="Watches for loose wires, impossible numbers (like 85°C reset errors or Power ≠ Volts × Amps), or frozen readings. If only one sensor is installed for a measurement, it clearly tells you whether a spike might be real or a sensor glitch."
+        useText="Checks if each of the 3 physical sensors on the conveyor is plugged in, communicating properly, and sending realistic numbers (not broken or stuck)."
+        workingText="Watches for loose wires, impossible numbers (like 85°C reset errors or missing 9.81 m/s² gravity vector), or frozen readings. If only one sensor is installed for a measurement, it clearly tells you whether a spike might be real or a sensor glitch."
       />
 
       <div className="flex flex-wrap items-center justify-between gap-3">

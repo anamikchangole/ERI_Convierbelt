@@ -28,9 +28,6 @@ public:
     Serial.print(",\"uptime_ms\":"); Serial.print(millis());
     Serial.print(",\"commanded_rpm\":"); Serial.print(motor.getCommandedRpm(), 1);
     Serial.print(",\"actual_rpm\":"); Serial.print(d.actualRpm, 1);
-    Serial.print(",\"motor_current\":"); Serial.print(d.currentA, 3);
-    Serial.print(",\"motor_voltage\":"); Serial.print(d.voltageV, 2);
-    Serial.print(",\"motor_power\":"); Serial.print(d.powerW, 2);
     Serial.print(",\"temperature\":"); Serial.print(d.temperatureC, 2);
     Serial.print(",\"vibration_rms\":"); Serial.print(d.vibrationRms, 3);
     Serial.print(",\"acceleration_x\":"); Serial.print(d.accelX, 3);
@@ -39,7 +36,6 @@ public:
     Serial.print(",\"pwm_duty\":"); Serial.print(motor.getPwmDutyPct());
     Serial.print(",\"motor_status\":\""); Serial.print(motorStateStr(motor.getMotorState())); Serial.print("\"");
     Serial.print(",\"sensor_health\":{");
-    Serial.print("\"INA226\":\""); Serial.print(sensorStatusStr(d.ina226Status)); Serial.print("\",");
     Serial.print("\"MPU6050\":\""); Serial.print(sensorStatusStr(d.mpu6050Status)); Serial.print("\",");
     Serial.print("\"DS18B20\":\""); Serial.print(sensorStatusStr(d.ds18b20Status)); Serial.print("\",");
     Serial.print("\"A3144\":\""); Serial.print(sensorStatusStr(d.hallStatus)); Serial.print("\"");
@@ -53,7 +49,6 @@ public:
     Serial.print(",\"fault_latched\":"); Serial.print(motor.isFaultLatched() ? "true" : "false");
     Serial.print(",\"fault_reason\":\""); Serial.print(motor.getFaultReason()); Serial.print("\"");
     Serial.print(",\"heartbeat_age_ms\":"); Serial.print(motor.getHeartbeatAgeMs());
-    Serial.print(",\"shunt_ohms\":"); Serial.print(sensors.getShuntOhms(), 4);
     Serial.println("}");
   }
 
@@ -203,24 +198,14 @@ private:
     }
 
     if (cmd == "SET_CALIBRATION") {
-      float shunt = extractJsonNumber(line, "shunt_ohms", -1.0f);
-      float maxCur = extractJsonNumber(line, "max_current_a", -1.0f);
       float ppr = extractJsonNumber(line, "pulses_per_rev", -1.0f);
-      if (shunt > 0.0f && maxCur > 0.0f) {
-        if (!sensors.reconfigureINA226(shunt, maxCur)) {
-          sendAck(cmdId, "REJECTED", "INA226_CALIBRATION_FAILED");
-          return;
-        }
-      }
       if (ppr >= 1.0f) {
         sensors.setPulsesPerRev((uint8_t)ppr);
       }
       ProtectionThresholds t = motor.getThresholds();
-      float limitCur = extractJsonNumber(line, "limit_current_a", -1.0f);
       float limitTemp = extractJsonNumber(line, "limit_temp_c", -1.0f);
       float limitVib = extractJsonNumber(line, "limit_vib_rms", -1.0f);
       float limitRpm = extractJsonNumber(line, "limit_max_rpm", -1.0f);
-      if (limitCur > 0.2f) t.maxCurrentA = limitCur;
       if (limitTemp > 25.0f) t.maxTempC = limitTemp;
       if (limitVib > 0.2f) t.maxVibrationRms = limitVib;
       if (limitRpm > 20.0f) t.maxRpm = limitRpm;

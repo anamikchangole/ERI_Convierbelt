@@ -1,15 +1,11 @@
 {
-  "model_version": "rf-iso-20261204174705",
-  "trained_at": "2026-12-04T17:47:06.015051+00:00",
+  "model_version": "rf-iso-20261206074047",
+  "trained_at": "2026-12-06T07:40:48.052152+00:00",
   "feature_names": [
     "commanded_rpm",
     "actual_rpm",
     "rpm_deviation",
     "rpm_ratio",
-    "motor_current",
-    "motor_voltage",
-    "motor_power",
-    "power_consistency_err",
     "temperature",
     "temp_rate_of_change",
     "vibration_rms",
@@ -35,10 +31,10 @@
   "synthetic_validation": {
     "train_samples": 1620,
     "test_samples": 540,
-    "accuracy": 0.9833,
-    "precision_weighted": 0.9836,
-    "recall_weighted": 0.9833,
-    "f1_weighted": 0.9833,
+    "accuracy": 0.9556,
+    "precision_weighted": 0.9559,
+    "recall_weighted": 0.9556,
+    "f1_weighted": 0.9548,
     "confusion_matrix": [
       [
         90,
@@ -63,9 +59,9 @@
       [
         0,
         0,
-        69,
-        6,
-        0,
+        58,
+        13,
+        4,
         0,
         0,
         0
@@ -73,10 +69,10 @@
       [
         0,
         0,
-        2,
-        72,
+        7,
+        68,
         0,
-        1,
+        0,
         0,
         0
       ],
@@ -135,27 +131,27 @@
         "support": 30.0
       },
       "Mechanical Friction": {
-        "precision": 0.971830985915493,
-        "recall": 0.92,
-        "f1-score": 0.9452054794520548,
+        "precision": 0.8923076923076924,
+        "recall": 0.7733333333333333,
+        "f1-score": 0.8285714285714286,
         "support": 75.0
       },
       "Mechanical Overload": {
-        "precision": 0.9230769230769231,
-        "recall": 0.96,
-        "f1-score": 0.9411764705882353,
+        "precision": 0.8395061728395061,
+        "recall": 0.9066666666666666,
+        "f1-score": 0.8717948717948718,
         "support": 75.0
       },
       "Motor Overheating": {
-        "precision": 1.0,
+        "precision": 0.9183673469387755,
         "recall": 1.0,
-        "f1-score": 1.0,
+        "f1-score": 0.9574468085106383,
         "support": 45.0
       },
       "Motor Stall": {
-        "precision": 0.9782608695652174,
+        "precision": 1.0,
         "recall": 1.0,
-        "f1-score": 0.989010989010989,
+        "f1-score": 1.0,
         "support": 45.0
       },
       "Normal": {
@@ -170,17 +166,17 @@
         "f1-score": 1.0,
         "support": 90.0
       },
-      "accuracy": 0.9833333333333333,
+      "accuracy": 0.9555555555555556,
       "macro avg": {
-        "precision": 0.9841460973197043,
-        "recall": 0.985,
-        "f1-score": 0.9844241173814099,
+        "precision": 0.9562726515107467,
+        "recall": 0.96,
+        "f1-score": 0.9572266386096173,
         "support": 540.0
       },
       "weighted avg": {
-        "precision": 0.9835922820460481,
-        "recall": 0.9833333333333333,
-        "f1-score": 0.9833039643676228,
+        "precision": 0.9559492046264533,
+        "recall": 0.9555555555555556,
+        "f1-score": 0.9548381090934283,
         "support": 540.0
       }
     }
@@ -192,23 +188,19 @@
     "note": "No labelled physical ESP32 hardware observations recorded yet."
   },
   "feature_importances": {
-    "commanded_rpm": 0.0125,
-    "actual_rpm": 0.0336,
-    "rpm_deviation": 0.0495,
-    "rpm_ratio": 0.0863,
-    "motor_current": 0.0916,
-    "motor_voltage": 0.027,
-    "motor_power": 0.0979,
-    "power_consistency_err": 0.0235,
-    "temperature": 0.0824,
-    "temp_rate_of_change": 0.0899,
-    "vibration_rms": 0.1559,
-    "acceleration_x": 0.0098,
-    "acceleration_y": 0.006,
-    "acceleration_z": 0.0088,
-    "accel_lateral_mag": 0.0243,
-    "pwm_duty": 0.0096,
-    "sensor_health_score": 0.0902,
-    "comm_verified": 0.1011
+    "commanded_rpm": 0.0311,
+    "actual_rpm": 0.0589,
+    "rpm_deviation": 0.1051,
+    "rpm_ratio": 0.1157,
+    "temperature": 0.1027,
+    "temp_rate_of_change": 0.1193,
+    "vibration_rms": 0.1937,
+    "acceleration_x": 0.0157,
+    "acceleration_y": 0.013,
+    "acceleration_z": 0.013,
+    "accel_lateral_mag": 0.0417,
+    "pwm_duty": 0.0269,
+    "sensor_health_score": 0.0911,
+    "comm_verified": 0.0722
   }
 }

@@ -3,8 +3,8 @@
  * ESP32 Firmware (ESP32 DevKit V1 / ESP32-WROOM-32)
  *
  * Modular Architecture:
- *  - config.h           : GPIO mapping, thresholds, INA226 calibration defaults
- *  - sensors.h          : DS18B20 (async), INA226, MPU6050 (gravity-removed RMS), A3144 Hall ISR
+ *  - config.h           : GPIO mapping and protection thresholds
+ *  - sensors.h          : DS18B20 (async), MPU6050 (gravity-removed RMS), A3144 Hall ISR
  *  - motor_protection.h : BTS7960 PWM control, LED/Buzzer state table, autonomous latched safety
  *  - comms_protocol.h   : Newline-delimited JSON telemetry & authenticated command ACK/NACK handler
  *
@@ -34,12 +34,8 @@ void setup() {
   // Initialize hardware motor protection FIRST so motor stays safely OFF at boot
   motorController.begin();
 
-  // Initialize sensors with configurable INA226 shunt parameters
-  sensorManager.begin(
-    DEFAULT_INA226_SHUNT_OHMS,
-    DEFAULT_INA226_MAX_CURRENT_A,
-    DEFAULT_PULSES_PER_REV
-  );
+  // Initialize sensors (MPU6050, DS18B20, A3144 Hall)
+  sensorManager.begin(DEFAULT_PULSES_PER_REV);
 
   // Configure ESP32 Hardware Task Watchdog (WDT)
 #if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3

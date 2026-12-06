@@ -193,15 +193,12 @@ export const LiveMonitoringPage: React.FC<LiveMonitoringPageProps> = ({ liveHist
       )}
 
       <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
-        <SingleMetricChart isDark={isDark} title="1. Motor Current (Amps)" subtitle="Goes high when belt is too heavy or jammed" data={chartData} lines={[{ key: 'motor_current', name: 'Amps', color: '#d97706' }]} unit="A" />
-        <SingleMetricChart isDark={isDark} title="2. Motor Voltage (Volts)" subtitle="Power supply level (should stay near 12V)" data={chartData} lines={[{ key: 'motor_voltage', name: 'Volts', color: '#0284c7' }]} unit="V" />
-        <SingleMetricChart isDark={isDark} title="3. Electrical Power (Watts)" subtitle="Total energy used (Volts × Amps)" data={chartData} lines={[{ key: 'motor_power', name: 'Watts', color: '#4f46e5' }]} unit="W" />
-        <SingleMetricChart isDark={isDark} title="4. Actual Motor Speed (RPM)" subtitle="True speed measured by the magnet sensor" data={chartData} lines={[{ key: 'actual_rpm', name: 'Actual RPM', color: '#059669' }]} unit="RPM" />
-        <SingleMetricChart isDark={isDark} title="5. Target vs Actual Speed" subtitle="A big gap means the motor is struggling" data={chartData} lines={[{ key: 'commanded_rpm', name: 'Target', color: '#94a3b8' }, { key: 'actual_rpm', name: 'Actual', color: '#4f46e5' }]} unit="RPM" />
-        <SingleMetricChart isDark={isDark} title="6. Motor Heat (Temperature)" subtitle="Shows if the motor is getting dangerously hot" data={chartData} lines={[{ key: 'temperature', name: 'Temp (°C)', color: '#e11d48' }]} unit="°C" />
-        <SingleMetricChart isDark={isDark} title="7. Vibration / Shake Level" subtitle="Spikes mean loose parts, imbalance, or bad bearings" data={chartData} lines={[{ key: 'vibration_rms', name: 'Shake', color: '#dc2626' }]} unit="m/s²" />
-        <SingleMetricChart isDark={isDark} title="8. 3-Direction Shake (X / Y / Z)" subtitle="Sideways (X/Y) vs vertical (Z) movement" data={chartData} lines={[{ key: 'acceleration_x', name: 'Left-Right X', color: '#0284c7' }, { key: 'acceleration_y', name: 'Front-Back Y', color: '#d97706' }, { key: 'acceleration_z', name: 'Up-Down Z', color: '#059669' }]} unit="m/s²" />
-        <SingleMetricChart isDark={isDark} title="9. AI Check Speed (Latency)" subtitle="How many milliseconds each safety check took" data={chartData} lines={[{ key: 'comm_latency_ms', name: 'Speed (ms)', color: '#7c3aed' }]} unit="ms" />
+        <SingleMetricChart isDark={isDark} title="1. Actual Motor Speed (RPM)" subtitle="True speed measured by the magnet sensor" data={chartData} lines={[{ key: 'actual_rpm', name: 'Actual RPM', color: '#059669' }]} unit="RPM" />
+        <SingleMetricChart isDark={isDark} title="2. Target vs Actual Speed" subtitle="A big gap means the motor is struggling" data={chartData} lines={[{ key: 'commanded_rpm', name: 'Target', color: '#94a3b8' }, { key: 'actual_rpm', name: 'Actual', color: '#4f46e5' }]} unit="RPM" />
+        <SingleMetricChart isDark={isDark} title="3. Motor Heat (Temperature)" subtitle="Shows if the motor is getting dangerously hot" data={chartData} lines={[{ key: 'temperature', name: 'Temp (°C)', color: '#e11d48' }]} unit="°C" />
+        <SingleMetricChart isDark={isDark} title="4. Vibration / Shake Level" subtitle="Spikes mean loose parts, imbalance, or bad bearings" data={chartData} lines={[{ key: 'vibration_rms', name: 'Shake', color: '#dc2626' }]} unit="m/s²" />
+        <SingleMetricChart isDark={isDark} title="5. 3-Direction Shake (X / Y / Z)" subtitle="Sideways (X/Y) vs vertical (Z) movement" data={chartData} lines={[{ key: 'acceleration_x', name: 'Left-Right X', color: '#0284c7' }, { key: 'acceleration_y', name: 'Front-Back Y', color: '#d97706' }, { key: 'acceleration_z', name: 'Up-Down Z', color: '#059669' }]} unit="m/s²" />
+        <SingleMetricChart isDark={isDark} title="6. AI Check Speed (Latency)" subtitle="How many milliseconds each safety check took" data={chartData} lines={[{ key: 'comm_latency_ms', name: 'Speed (ms)', color: '#7c3aed' }]} unit="ms" />
       </div>
     </div>
   );

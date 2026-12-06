@@ -52,7 +52,7 @@ export const ConveyorBeltSVG: React.FC<ConveyorBeltSVGProps> = ({ liveState }) =
   const motorHighlight =
     hasData &&
     opState !== 'NORMAL' &&
-    (affected.includes('motor') || affected.includes('geared') || affected.includes('ina226') || affected.includes('ds18b20'));
+    (affected.includes('motor') || affected.includes('geared') || affected.includes('ds18b20'));
   const rollerHighlight =
     hasData &&
     opState !== 'NORMAL' &&
@@ -209,14 +209,6 @@ export const ConveyorBeltSVG: React.FC<ConveyorBeltSVGProps> = ({ liveState }) =
             Heat Sensor
           </text>
           <line x1="46" y1="22" x2="46" y2="62" stroke={isDark ? '#334155' : '#cbd5e1'} strokeDasharray="3 3" />
-        </g>
-
-        <g transform="translate(24, 166)">
-          <rect width="94" height="22" rx="8" fill={cardSurface} stroke={sensorColor('INA226')} strokeWidth="1.4" />
-          <circle cx="11" cy="11" r="3.5" fill={sensorColor('INA226')} />
-          <text x="53" y="14" textAnchor="middle" fill={textPrimary} fontSize="9" fontWeight="600" fontFamily="monospace">
-            Power Sensor
-          </text>
         </g>
 
         <g transform="translate(152, 22)">

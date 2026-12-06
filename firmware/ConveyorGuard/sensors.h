@@ -7,7 +7,6 @@
 #include <DallasTemperature.h>
 #include <Adafruit_MPU6050.h>
 #include <Adafruit_Sensor.h>
-#include <INA226.h>
 #include "config.h"
 
 enum SensorStatus {
@@ -30,12 +29,6 @@ inline const char* sensorStatusStr(SensorStatus s) {
 }
 
 struct SensorTelemetry {
-  // INA226
-  float currentA = 0.0f;
-  float voltageV = 0.0f;
-  float powerW = 0.0f;
-  SensorStatus ina226Status = SENSOR_INIT_FAILED;
-
   // MPU6050
   float accelX = 0.0f;
   float accelY = 0.0f;
@@ -57,47 +50,30 @@ class SensorManager {
 public:
   SensorManager()
     : _oneWire(PIN_DS18B20_DATA),
-      _ds18b20(&_oneWire),
-      _ina226(I2C_ADDR_INA226) {}
+      _ds18b20(&_oneWire) {}
 
-  void begin(float shuntOhms, float maxExpectedCurrentA, uint8_t pulsesPerRev) {
-    _shuntOhms = shuntOhms;
-    _maxExpectedCurrentA = maxExpectedCurrentA;
+  void begin(uint8_t pulsesPerRev) {
     _pulsesPerRev = max((uint8_t)1, pulsesPerRev);
 
     Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL);
     Wire.setTimeOut(50); // Prevent I2C lockups
 
-    initINA226();
     initMPU6050();
     initDS18B20();
     initHallSensor();
-  }
-
-  bool reconfigureINA226(float shuntOhms, float maxExpectedCurrentA) {
-    if (shuntOhms <= 0.0001f || maxExpectedCurrentA <= 0.05f) {
-      return false;
-    }
-    _shuntOhms = shuntOhms;
-    _maxExpectedCurrentA = maxExpectedCurrentA;
-    return initINA226();
   }
 
   void setPulsesPerRev(uint8_t ppr) {
     _pulsesPerRev = max((uint8_t)1, ppr);
   }
 
-  float getShuntOhms() const { return _shuntOhms; }
-  float getMaxExpectedCurrentA() const { return _maxExpectedCurrentA; }
-
   // Non-blocking periodic update
   void update(float commandedRpm) {
     unsigned long now = millis();
 
-    // 1. Fast loop: INA226 + MPU6050
+    // 1. Fast loop: MPU6050
     if (now - _lastFastSampleMs >= SENSOR_FAST_INTERVAL_MS) {
       _lastFastSampleMs = now;
-      sampleINA226();
       sampleMPU6050();
     }
 
@@ -127,18 +103,14 @@ private:
   OneWire _oneWire;
   DallasTemperature _ds18b20;
   Adafruit_MPU6050 _mpu;
-  INA226 _ina226;
 
   SensorTelemetry _data;
 
-  float _shuntOhms = DEFAULT_INA226_SHUNT_OHMS;
-  float _maxExpectedCurrentA = DEFAULT_INA226_MAX_CURRENT_A;
   uint8_t _pulsesPerRev = DEFAULT_PULSES_PER_REV;
 
   unsigned long _lastFastSampleMs = 0;
   unsigned long _lastTempReqMs = 0;
   bool _tempConversionPending = false;
-  uint8_t _inaErrorCount = 0;
   uint8_t _mpuErrorCount = 0;
   uint8_t _dsErrorCount = 0;
 
@@ -167,25 +139,6 @@ private:
   bool i2cDevicePresent(uint8_t addr) {
     Wire.beginTransmission(addr);
     return (Wire.endTransmission() == 0);
-  }
-
-  bool initINA226() {
-    if (!i2cDevicePresent(I2C_ADDR_INA226) || !_ina226.begin()) {
-      _data.ina226Status = SENSOR_INIT_FAILED;
-      return false;
-    }
-    // Rob Tillaart INA226 calibration API: setMaxCurrentShunt(maxCurrent, shunt)
-    int err = _ina226.setMaxCurrentShunt(_maxExpectedCurrentA, _shuntOhms);
-    if (err != 0) {
-      _data.ina226Status = SENSOR_INVALID_DATA;
-      return false;
-    }
-    _ina226.setAverage(INA226_16_SAMPLES);
-    _ina226.setBusVoltageConversionTime(INA226_1100_us);
-    _ina226.setShuntVoltageConversionTime(INA226_1100_us);
-    _data.ina226Status = SENSOR_HEALTHY;
-    _inaErrorCount = 0;
-    return true;
   }
 
   bool initMPU6050() {
@@ -219,38 +172,6 @@ private:
     pinMode(PIN_HALL_SENSOR, INPUT_PULLUP);
     attachInterrupt(digitalPinToInterrupt(PIN_HALL_SENSOR), handleHallInterrupt, FALLING);
     _data.hallStatus = SENSOR_HEALTHY;
-  }
-
-  void sampleINA226() {
-    if (!i2cDevicePresent(I2C_ADDR_INA226)) {
-      _inaErrorCount++;
-      if (_inaErrorCount >= 5) {
-        _data.ina226Status = SENSOR_DISCONNECTED;
-      }
-      return;
-    }
-    if (_data.ina226Status == SENSOR_INIT_FAILED || _data.ina226Status == SENSOR_DISCONNECTED) {
-      initINA226();
-      if (_data.ina226Status != SENSOR_HEALTHY) return;
-    }
-
-    float v = _ina226.getBusVoltage();
-    float c = _ina226.getCurrent();
-    float p = _ina226.getPower();
-
-    if (isnan(v) || isnan(c) || isnan(p) || v < -1.0f || v > 36.0f || fabs(c) > 30.0f) {
-      _inaErrorCount++;
-      if (_inaErrorCount >= 5) {
-        _data.ina226Status = SENSOR_INVALID_DATA;
-      }
-      return;
-    }
-
-    _inaErrorCount = 0;
-    _data.voltageV = v;
-    _data.currentA = fabs(c);
-    _data.powerW = fabs(p);
-    _data.ina226Status = SENSOR_HEALTHY;
   }
 
   void sampleMPU6050() {
@@ -377,9 +298,8 @@ private:
 
     if (lastPulseMs == 0 || (now - lastPulseMs) > HALL_ZERO_RPM_TIMEOUT_MS) {
       _data.actualRpm = 0.0f;
-      // Note: Do not mark Hall disconnected just because motor is stopped.
-      // Only flag STALE if motor is actively commanded and drawing normal current for prolonged duration.
-      if (commandedRpm > 25.0f && _data.currentA > 0.25f) {
+      // Only flag STALE if motor is actively commanded and MPU6050 shows motion vibration with zero Hall pulses.
+      if (commandedRpm > 25.0f && _data.vibrationRms > 0.05f) {
         if (_hallMissingStartMs == 0) _hallMissingStartMs = now;
         if (now - _hallMissingStartMs > 3000UL) {
           _data.hallStatus = SENSOR_STALE;

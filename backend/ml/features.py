@@ -6,10 +6,6 @@ FEATURE_NAMES: List[str] = [
     "actual_rpm",
     "rpm_deviation",
     "rpm_ratio",
-    "motor_current",
-    "motor_voltage",
-    "motor_power",
-    "power_consistency_err",
     "temperature",
     "temp_rate_of_change",
     "vibration_rms",
@@ -27,10 +23,6 @@ FEATURE_DISPLAY_NAMES: Dict[str, str] = {
     "actual_rpm": "Actual RPM",
     "rpm_deviation": "RPM Deviation",
     "rpm_ratio": "RPM Efficiency Ratio",
-    "motor_current": "Motor Current (A)",
-    "motor_voltage": "Motor Voltage (V)",
-    "motor_power": "Motor Power (W)",
-    "power_consistency_err": "V*I Power Mismatch (W)",
     "temperature": "Motor Temperature (°C)",
     "temp_rate_of_change": "Temperature Rate (°C/s)",
     "vibration_rms": "Vibration RMS (m/s²)",
@@ -48,10 +40,6 @@ EXPECTED_RANGES: Dict[str, Tuple[float, float]] = {
     "actual_rpm": (0.0, 180.0),
     "rpm_deviation": (-8.0, 10.0),
     "rpm_ratio": (0.85, 1.05),
-    "motor_current": (0.0, 1.45),
-    "motor_voltage": (10.8, 13.2),
-    "motor_power": (0.0, 18.0),
-    "power_consistency_err": (0.0, 0.8),
     "temperature": (22.0, 52.0),
     "temp_rate_of_change": (-0.2, 0.25),
     "vibration_rms": (0.0, 0.45),
@@ -91,9 +79,6 @@ def extract_feature_vector(
 
     cmd_rpm = _safe_float(telemetry.get("commanded_rpm"), 0.0)
     act_rpm = _safe_float(telemetry.get("actual_rpm"), 0.0)
-    cur = _safe_float(telemetry.get("motor_current"), 0.0)
-    volt = _safe_float(telemetry.get("motor_voltage"), 12.0)
-    pwr = _safe_float(telemetry.get("motor_power"), 0.0)
     temp = _safe_float(telemetry.get("temperature"), 28.0)
     vib = _safe_float(telemetry.get("vibration_rms"), 0.0)
     ax = _safe_float(telemetry.get("acceleration_x"), 0.0)
@@ -102,12 +87,11 @@ def extract_feature_vector(
     pwm = _safe_float(telemetry.get("pwm_duty"), 0.0)
 
     sh = telemetry.get("sensor_health", {}) or {}
-    healthy_cnt = sum(1 for k in ("INA226", "MPU6050", "DS18B20", "A3144") if sh.get(k, "HEALTHY") == "HEALTHY")
-    sensor_score = healthy_cnt / 4.0
+    healthy_cnt = sum(1 for k in ("MPU6050", "DS18B20", "A3144") if sh.get(k, "HEALTHY") == "HEALTHY")
+    sensor_score = healthy_cnt / 3.0
 
     rpm_dev = cmd_rpm - act_rpm
     rpm_ratio = (act_rpm / cmd_rpm) if cmd_rpm > 5.0 else (1.0 if act_rpm < 2.0 else 0.0)
-    pwr_err = abs(pwr - (volt * cur))
     lat_mag = math.sqrt(ax * ax + ay * ay)
 
     return {
@@ -115,10 +99,6 @@ def extract_feature_vector(
         "actual_rpm": act_rpm,
         "rpm_deviation": rpm_dev,
         "rpm_ratio": rpm_ratio,
-        "motor_current": cur,
-        "motor_voltage": volt,
-        "motor_power": pwr,
-        "power_consistency_err": pwr_err,
         "temperature": temp,
         "temp_rate_of_change": float(temp_roc),
         "vibration_rms": vib,

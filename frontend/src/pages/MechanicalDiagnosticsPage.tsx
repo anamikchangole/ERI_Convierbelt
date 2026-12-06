@@ -12,7 +12,7 @@ export const MechanicalDiagnosticsPage: React.FC<{ liveState: LiveState | null }
       <SectionGuide
         title="Mechanical Faults (Machine Mechanic)"
         useText="Tells you if the belt or motor has a physical problem—like Motor Overload, Belt Jam, Worn Bearings, High Friction, or Overheating—and which part to check."
-        workingText="Never guesses from just one sensor. It looks at Electricity (Amps), Speed (RPM), Shake (Vibration), and Heat (°C) together and requires at least 2 matching clues before naming a fault."
+        workingText="Never guesses from just one sensor. It looks at Speed (RPM), Shake (Vibration), and Heat (°C) together and requires at least 2 matching clues before naming a fault."
       />
 
       <div className="scada-card p-5 space-y-4">
@@ -36,9 +36,9 @@ export const MechanicalDiagnosticsPage: React.FC<{ liveState: LiveState | null }
             </div>
           </div>
           <div className="bg-slate-50 dark:bg-zinc-900 border border-slate-200/80 dark:border-zinc-800 p-3.5 rounded-lg">
-            <div className="text-slate-500 dark:text-zinc-400">Electricity &amp; Speed Now</div>
+            <div className="text-slate-500 dark:text-zinc-400">Speed &amp; PWM Now</div>
             <div className="font-mono font-semibold text-slate-900 dark:text-white mt-1">
-              {hasData ? `${t!.motor_current.toFixed(2)} A · ${t!.actual_rpm.toFixed(1)} / ${t!.commanded_rpm.toFixed(1)} RPM` : '0.00 A · 0.0 / 0.0 RPM'}
+              {hasData ? `${t!.actual_rpm.toFixed(1)} / ${t!.commanded_rpm.toFixed(1)} RPM · PWM ${t!.pwm_duty}%` : '0.0 / 0.0 RPM · PWM 0%'}
             </div>
           </div>
           <div className="bg-slate-50 dark:bg-zinc-900 border border-slate-200/80 dark:border-zinc-800 p-3.5 rounded-lg">
@@ -89,7 +89,6 @@ export const MechanicalDiagnosticsPage: React.FC<{ liveState: LiveState | null }
             <thead>
               <tr className="text-slate-500 dark:text-zinc-400 bg-slate-50 dark:bg-zinc-900 border-y border-slate-200 dark:border-zinc-800 text-left">
                 <th className="py-2.5 px-3 font-medium">Problem Name</th>
-                <th className="py-2.5 px-3 font-medium">Electricity (Amps)</th>
                 <th className="py-2.5 px-3 font-medium">Belt Speed (RPM)</th>
                 <th className="py-2.5 px-3 font-medium">Shake (Vibration)</th>
                 <th className="py-2.5 px-3 font-medium">Heat (Temp)</th>
@@ -98,35 +97,30 @@ export const MechanicalDiagnosticsPage: React.FC<{ liveState: LiveState | null }
             <tbody className="divide-y divide-slate-100 dark:divide-zinc-800 text-slate-700 dark:text-zinc-300">
               <tr>
                 <td className="py-2.5 px-3 font-semibold text-slate-900 dark:text-white">Motor Overload (Too Heavy)</td>
-                <td className="py-2.5 px-3"><span className="pill-amber">High</span></td>
                 <td className="py-2.5 px-3"><span className="pill-red">Slows Down (&gt;18%)</span></td>
-                <td className="py-2.5 px-3">Normal / Rising</td>
+                <td className="py-2.5 px-3"><span className="pill-amber">Elevated Shake</span></td>
                 <td className="py-2.5 px-3">Warming Up</td>
               </tr>
               <tr>
                 <td className="py-2.5 px-3 font-semibold text-slate-900 dark:text-white">Motor Stall / Belt Jam</td>
-                <td className="py-2.5 px-3"><span className="pill-red">Very High Spike</span></td>
                 <td className="py-2.5 px-3"><span className="pill-red">Stopped (&lt; 5 RPM)</span></td>
-                <td className="py-2.5 px-3">Sudden Bump</td>
+                <td className="py-2.5 px-3"><span className="pill-red">Sudden Bump / High Shake</span></td>
                 <td className="py-2.5 px-3">Heats Fast</td>
               </tr>
               <tr>
                 <td className="py-2.5 px-3 font-semibold text-slate-900 dark:text-white">Worn Roller Bearings</td>
-                <td className="py-2.5 px-3">Slightly High</td>
                 <td className="py-2.5 px-3">Slight Drop</td>
                 <td className="py-2.5 px-3"><span className="pill-red">Strong Sideways Shake</span></td>
                 <td className="py-2.5 px-3">Slowly Rises</td>
               </tr>
               <tr>
                 <td className="py-2.5 px-3 font-semibold text-slate-900 dark:text-white">Belt Rubbing / Friction</td>
-                <td className="py-2.5 px-3"><span className="pill-amber">High</span></td>
-                <td className="py-2.5 px-3">Moderate Drop</td>
+                <td className="py-2.5 px-3"><span className="pill-amber">Moderate Drop</span></td>
                 <td className="py-2.5 px-3">Low</td>
                 <td className="py-2.5 px-3"><span className="pill-amber">Gets Hot</span></td>
               </tr>
               <tr>
                 <td className="py-2.5 px-3 font-semibold text-slate-900 dark:text-white">Belt Slipping on Roller</td>
-                <td className="py-2.5 px-3">Normal / Low</td>
                 <td className="py-2.5 px-3"><span className="pill-amber">Roller spins faster than belt</span></td>
                 <td className="py-2.5 px-3">Low</td>
                 <td className="py-2.5 px-3">Needs 2nd Belt Sensor</td>

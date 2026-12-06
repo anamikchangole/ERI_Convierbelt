@@ -128,7 +128,7 @@ class ReportGenerator:
         charts: Dict[str, Path] = {}
         ts_tag = uuid.uuid4().hex[:8]
 
-        # 1. Trend history chart (RPM, Current, Vibration, Temp)
+        # 1. Trend history chart (RPM, Temperature, Vibration)
         trend: List[Dict[str, Any]] = incident.trend_history_json or []
         if trend:
             fig, axes = plt.subplots(2, 1, figsize=(7.2, 4.0), dpi=150, sharex=True)
@@ -148,9 +148,9 @@ class ReportGenerator:
             ax1.legend(loc="upper left", fontsize=7, facecolor="#0f172a", labelcolor="#e2e8f0")
             ax1.set_title("Pre-Incident & Fault Telemetry Trend", color="#f8fafc", fontsize=9)
 
-            ax2.plot(xs, [r.get("motor_current", 0) for r in trend], color="#f59e0b", label="Current (A)", lw=1.5)
+            ax2.plot(xs, [r.get("temperature", 0) for r in trend], color="#f59e0b", label="Temp (°C)", lw=1.5)
             ax2.plot(xs, [r.get("vibration_rms", 0) for r in trend], color="#ef4444", label="Vibration RMS", lw=1.5)
-            ax2.set_ylabel("A / m/s²", color="#cbd5e1", fontsize=8)
+            ax2.set_ylabel("°C / m/s²", color="#cbd5e1", fontsize=8)
             ax2.set_xlabel("Sample Index", color="#cbd5e1", fontsize=8)
             ax2.legend(loc="upper left", fontsize=7, facecolor="#0f172a", labelcolor="#e2e8f0")
 
@@ -322,7 +322,7 @@ class ReportGenerator:
         # 3. Sensor Telemetry
         story.append(Paragraph("3. Sensor Telemetry (Before vs During Incident)", h2_style))
         tel_rows = [["Parameter", "Before Incident", "During Incident"]]
-        for k in ["commanded_rpm", "actual_rpm", "motor_current", "motor_voltage", "motor_power", "temperature", "vibration_rms", "pwm_duty", "motor_status"]:
+        for k in ["commanded_rpm", "actual_rpm", "temperature", "vibration_rms", "pwm_duty", "motor_status"]:
             if k in during or k in before:
                 tel_rows.append([k, str(before.get(k, "-")), str(during.get(k, "-"))])
         t_tel = Table(tel_rows, colWidths=[58 * mm, 60 * mm, 60 * mm])

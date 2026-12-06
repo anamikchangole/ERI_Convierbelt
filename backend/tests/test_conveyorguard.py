@@ -37,9 +37,6 @@ def _normal_telemetry(**overrides):
         "uptime_ms": 15000,
         "commanded_rpm": 100.0,
         "actual_rpm": 98.0,
-        "motor_current": 0.85,
-        "motor_voltage": 12.0,
-        "motor_power": 10.2,
         "temperature": 31.5,
         "vibration_rms": 0.12,
         "acceleration_x": 0.02,
@@ -48,7 +45,6 @@ def _normal_telemetry(**overrides):
         "pwm_duty": 55,
         "motor_status": "RUNNING",
         "sensor_health": {
-            "INA226": "HEALTHY",
             "MPU6050": "HEALTHY",
             "DS18B20": "HEALTHY",
             "A3144": "HEALTHY",
@@ -101,24 +97,18 @@ def test_serial_discovery_and_motor_safety_interlocks():
 def test_sensor_fault_detection_and_single_sensor_disclosure():
     mon = SensorHealthMonitor("CONVEYOR-01")
 
-    # 1. INA226 inconsistent power P != V*I
-    res_ina = mon.evaluate(_normal_telemetry(motor_power=25.0))
-    assert not res_ina["overall_healthy"]
-    assert res_ina["primary_fault"]["sensor_type"] == "INA226"
-    assert res_ina["primary_fault"]["fault_subtype"] == "INCONSISTENT_PHYSICAL_MEASUREMENT"
-
-    # 2. DS18B20 85.0°C power-on reset error
+    # 1. DS18B20 85.0°C power-on reset error
     res_ds = mon.evaluate(_normal_telemetry(temperature=85.0))
     assert not res_ds["overall_healthy"]
     assert res_ds["primary_fault"]["sensor_type"] == "DS18B20"
 
-    # 3. MPU6050 zero vector
+    # 2. MPU6050 zero vector
     res_mpu = mon.evaluate(_normal_telemetry(acceleration_x=0.0, acceleration_y=0.0, acceleration_z=0.0))
     assert not res_mpu["overall_healthy"]
     assert res_mpu["primary_fault"]["sensor_type"] == "MPU6050"
 
-    # 4. A3144 missing pulses while current nominal -> single sensor note must disclose limitation
-    res_hall = mon.evaluate(_normal_telemetry(actual_rpm=0.0, motor_current=0.82))
+    # 3. A3144 missing pulses while MPU6050 shows running vibration -> single sensor note must disclose limitation
+    res_hall = mon.evaluate(_normal_telemetry(actual_rpm=0.0, vibration_rms=0.14))
     assert not res_hall["overall_healthy"]
     assert res_hall["primary_fault"]["sensor_type"] == "A3144"
     assert res_hall["primary_fault"]["conclusive_distinction"] is False
@@ -126,16 +116,16 @@ def test_sensor_fault_detection_and_single_sensor_disclosure():
 
 def test_mechanical_diagnostics_corroboration_rules():
     mech = MechanicalDiagnostics()
-    limits = {"max_safe_current_a": 3.5, "max_safe_temp_c": 65.0, "max_safe_vibration_rms": 1.8}
+    limits = {"max_safe_temp_c": 65.0, "max_safe_vibration_rms": 1.8}
 
-    # Motor overload: high current + dropped RPM
-    d_overload = mech.evaluate(_normal_telemetry(motor_current=2.3, actual_rpm=60.0), limits)
+    # Motor overload: dropped RPM + elevated vibration
+    d_overload = mech.evaluate(_normal_telemetry(actual_rpm=60.0, vibration_rms=0.72), limits)
     assert d_overload.fault_detected
     assert d_overload.fault_subtype == "Motor overload"
     assert len(d_overload.corroborating_signals) >= 2
 
-    # Single-sensor critical current ONLY (RPM normal, vib normal, temp normal) -> must NOT classify specific fault
-    d_single = mech.evaluate(_normal_telemetry(motor_current=3.8, actual_rpm=98.0, vibration_rms=0.1, temperature=31.0), limits)
+    # Single-sensor critical temperature ONLY (RPM normal, vib normal) -> must NOT classify specific fault
+    d_single = mech.evaluate(_normal_telemetry(actual_rpm=98.0, vibration_rms=0.1, temperature=68.0), limits)
     assert d_single.fault_detected
     assert d_single.fault_subtype == "Suspected mechanical fault"
 
@@ -263,11 +253,11 @@ def test_websocket_calibration_and_csv_export():
 
         # Calibration GET & PUT
         cal_get = client.get("/api/calibration").json()
-        assert cal_get["ina226_shunt_ohms"] > 0
+        assert cal_get["max_safe_rpm"] > 0
         cal_put = client.put("/api/calibration", json={
             **cal_get,
-            "ina226_shunt_ohms": 0.05,
-            "ina226_max_expected_current_a": 4.0,
+            "max_safe_temp_c": 70.0,
+            "max_safe_vibration_rms": 2.0,
         })
         assert cal_put.status_code == 200
         assert cal_put.json()["status"] == "updated"
@@ -286,8 +276,6 @@ def test_websocket_calibration_and_csv_export():
         r_ingest = client.post("/api/telemetry/ingest", json={
             "actual_rpm": 124.0,
             "commanded_rpm": 125.0,
-            "motor_current": 1.15,
-            "motor_voltage": 12.1,
             "temperature": 34.2,
             "vibration_rms": 0.16,
             "source_mode": "HARDWARE",
@@ -299,7 +287,6 @@ def test_websocket_calibration_and_csv_export():
         from backend.database.session import get_database
         get_database()["sensor_readings"].insert_one({
             "actual_rpm": 142.5,
-            "motor_current": 1.35,
             "temperature": 36.8,
             "vibration_rms": 0.22,
         })

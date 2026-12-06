@@ -247,9 +247,9 @@ class CyberSecurityMonitor:
                     evidence={
                         "sequence": telemetry.get("sequence"),
                         "heartbeat_age_ms": telemetry.get("heartbeat_age_ms"),
-                        "motor_power": telemetry.get("motor_power"),
-                        "motor_current": telemetry.get("motor_current"),
-                        "motor_voltage": telemetry.get("motor_voltage"),
+                        "commanded_rpm": telemetry.get("commanded_rpm"),
+                        "actual_rpm": telemetry.get("actual_rpm"),
+                        "pwm_duty": telemetry.get("pwm_duty"),
                     },
                     requires_shutdown=True,
                 )
@@ -302,11 +302,9 @@ class CyberSecurityMonitor:
             )
 
         # 4. False Data Injection (FDI) cross-check: physical impossibility with spoofed status
-        cur = float(telemetry.get("motor_current", 0.0) or 0.0)
-        volt = float(telemetry.get("motor_voltage", 0.0) or 0.0)
-        pwr = float(telemetry.get("motor_power", 0.0) or 0.0)
         cmd_rpm = float(telemetry.get("commanded_rpm", 0.0) or 0.0)
         act_rpm = float(telemetry.get("actual_rpm", 0.0) or 0.0)
+        pwm_duty = int(telemetry.get("pwm_duty", 0) or 0)
         motor_status = str(telemetry.get("motor_status", "STOPPED"))
 
         if motor_status == "STOPPED" and act_rpm > 30.0 and cmd_rpm == 0.0:
@@ -321,16 +319,15 @@ class CyberSecurityMonitor:
                 requires_shutdown=True,
             )
 
-        expected_p = volt * cur
-        if abs(pwr - expected_p) > max(3.0, 0.4 * expected_p) and telemetry.get("sensor_health", {}).get("INA226") == "HEALTHY":
+        if pwm_duty == 0 and act_rpm > 30.0 and cmd_rpm == 0.0:
             return SecurityVerdict(
                 detected=True,
                 attack_type="FALSE_DATA_INJECTION",
                 classification="SUSPECTED_ATTACK",
                 severity="HIGH",
                 blocked=True,
-                description=f"Reported power ({pwr:.2f}W) strongly contradicts V*I ({expected_p:.2f}W) while INA226 reports HEALTHY.",
-                evidence={"reported_power": pwr, "expected_power": round(expected_p, 2)},
+                description="Telemetry reports high shaft RPM while PWM duty is 0% and commanded RPM=0.",
+                evidence={"pwm_duty": pwm_duty, "actual_rpm": act_rpm, "commanded_rpm": cmd_rpm},
                 requires_shutdown=True,
             )
 

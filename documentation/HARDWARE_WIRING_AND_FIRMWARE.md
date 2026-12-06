@@ -7,10 +7,8 @@
 | Component | Signal | ESP32 GPIO | Notes |
 |---|---|---|---|
 | DS18B20 | DATA | GPIO4 | Add 4.7 kΩ pull-up resistor between DATA and 3.3V |
-| MPU6050 | SDA | GPIO21 | Shared I2C bus (default addr `0x68`) |
-| MPU6050 | SCL | GPIO22 | Shared I2C bus |
-| INA226 | SDA | GPIO21 | Shared I2C bus (default addr `0x40`) |
-| INA226 | SCL | GPIO22 | Shared I2C bus |
+| MPU6050 | SDA | GPIO21 | I2C bus (default addr `0x68`) |
+| MPU6050 | SCL | GPIO22 | I2C bus |
 | A3144 Hall | OUT | GPIO32 | Interrupt-capable input; 10 kΩ pull-up to 3.3V |
 | BTS7960 | RPWM | GPIO25 | 20 kHz PWM forward drive |
 | BTS7960 | LPWM | GPIO26 | Held at 0 for unidirectional safety |
@@ -24,7 +22,7 @@
 ## 2. Power Architecture
 
 - **ESP32 & Logic:** Powered from MacBook USB data cable (5V USB -> ESP32 onboard regulator -> 3.3V logic).
-- **Motor Power:** Separate fused 12V DC supply connected to BTS7960 `B+`/`B-` through the INA226 current shunt (`VIN+` -> `VIN-`).
+- **Motor Power:** Separate fused 12V DC supply connected directly to BTS7960 `B+`/`B-`.
 - **Common Ground:** Connect 12V negative (`GND`) to ESP32 `GND` so PWM and I2C/Hall logic references match.
 
 ## 3. Arduino IDE / CLI Firmware Upload Instructions
@@ -35,14 +33,10 @@ Install the required Arduino libraries (Library Manager or `arduino-cli lib inst
 - `DallasTemperature`
 - `Adafruit MPU6050`
 - `Adafruit Unified Sensor`
-- `INA226` by Rob Tillaart
 
 1. Open `firmware/ConveyorGuard/ConveyorGuard.ino` in Arduino IDE 2.x.
 2. Select Board: **ESP32 Dev Module** (ESP32 Arduino Core 2.x or 3.x supported).
-3. Review `firmware/ConveyorGuard/config.h`:
-   - Set `DEFAULT_INA226_SHUNT_OHMS` to your actual shunt resistor (commonly `0.100f` or `0.002f` — inspect your INA226 board marking such as `R100`).
-   - Set `DEFAULT_INA226_MAX_CURRENT_A` and protection limits as needed.
-   - Alternatively, adjust INA226 shunt calibration anytime from the Dashboard **Settings** tab (synced live via `SET_CALIBRATION`).
+3. Review `firmware/ConveyorGuard/config.h` and adjust protection limits (`DEFAULT_MAX_MOTOR_RPM`, `DEFAULT_MAX_TEMP_C`, `DEFAULT_MAX_VIBRATION_RMS`) as needed, or update them anytime from the Dashboard **Settings** tab (synced live via `SET_CALIBRATION`).
 4. Select the macOS port (`/dev/cu.usbserial*`, `/dev/cu.SLAB_USBtoUART*`, `/dev/cu.wchusbserial*`, or `/dev/cu.usbmodem*`) and click **Upload**.
 
 ## 4. Autonomous Protection Behaviour

@@ -63,12 +63,9 @@ class SimulationRequest(BaseModel):
 
 
 class CalibrationUpdateRequest(BaseModel):
-    ina226_shunt_ohms: float = Field(gt=0.0001, le=10.0)
-    ina226_max_expected_current_a: float = Field(gt=0.05, le=50.0)
     hall_pulses_per_rev: int = Field(ge=1, le=64)
     max_safe_rpm: float = Field(ge=20.0, le=500.0)
     min_safe_rpm: float = Field(ge=5.0, le=100.0)
-    max_safe_current_a: float = Field(gt=0.2, le=30.0)
     max_safe_temp_c: float = Field(gt=25.0, le=120.0)
     max_safe_vibration_rms: float = Field(gt=0.1, le=20.0)
     heartbeat_timeout_sec: float = Field(ge=1.0, le=60.0)
@@ -87,9 +84,6 @@ class TelemetryIngestRequest(BaseModel):
     sequence: int = 0
     commanded_rpm: float = 0.0
     actual_rpm: float = 0.0
-    motor_current: float = 0.0
-    motor_voltage: float = 12.0
-    motor_power: Optional[float] = None
     temperature: float = 28.0
     vibration_rms: float = 0.0
     acceleration_x: float = 0.0
@@ -414,21 +408,12 @@ def ingest_telemetry(req: TelemetryIngestRequest):
     if token != settings.operator_session_token:
         raise HTTPException(status_code=401, detail="Invalid session/device auth_token")
 
-    motor_voltage = float(req.motor_voltage)
-    motor_power = (
-        float(req.motor_power)
-        if req.motor_power is not None
-        else round(motor_voltage * float(req.motor_current), 3)
-    )
     motor_status = req.motor_status or ("RUNNING" if req.actual_rpm > 0.5 or req.commanded_rpm > 0.5 else "STOPPED")
     payload: Dict[str, Any] = {
         "device_id": req.device_id,
         "sequence": req.sequence,
         "commanded_rpm": req.commanded_rpm,
         "actual_rpm": req.actual_rpm,
-        "motor_current": req.motor_current,
-        "motor_voltage": motor_voltage,
-        "motor_power": motor_power,
         "temperature": req.temperature,
         "vibration_rms": req.vibration_rms,
         "acceleration_x": req.acceleration_x,
@@ -438,7 +423,7 @@ def ingest_telemetry(req: TelemetryIngestRequest):
         "motor_status": motor_status,
         "fault_latched": req.fault_latched,
         "sensor_health": req.sensor_health
-        or {"INA226": "HEALTHY", "MPU6050": "HEALTHY", "DS18B20": "HEALTHY", "A3144": "HEALTHY"},
+        or {"MPU6050": "HEALTHY", "DS18B20": "HEALTHY", "A3144": "HEALTHY"},
         "heartbeat_age_ms": req.heartbeat_age_ms,
     }
     state = runtime.safety_engine.process_telemetry(payload, source_mode=req.source_mode)
@@ -464,8 +449,6 @@ def get_telemetry_history(
         ts = coerce_utc(r.get("timestamp")) or (r["_id"].generation_time if hasattr(r.get("_id"), "generation_time") else utcnow())
         cmd_rpm = float(r.get("commanded_rpm", r.get("actual_rpm", 0.0)) or 0.0)
         act_rpm = float(r.get("actual_rpm", 0.0) or 0.0)
-        cur = float(r.get("motor_current", 0.0) or 0.0)
-        volt = float(r.get("motor_voltage", 12.0 if (act_rpm > 0 or cur > 0) else 0.0) or 0.0)
         items.append(
             {
                 "id": r.get("reading_id", 0),
@@ -475,9 +458,6 @@ def get_telemetry_history(
                 "commanded_rpm": cmd_rpm,
                 "actual_rpm": act_rpm,
                 "rpm_deviation": float(r.get("rpm_deviation", round(cmd_rpm - act_rpm, 2)) or 0.0),
-                "motor_current": cur,
-                "motor_voltage": volt,
-                "motor_power": float(r.get("motor_power") if r.get("motor_power") is not None else round(volt * cur, 3)),
                 "temperature": float(r.get("temperature", 0.0) or 0.0),
                 "vibration_rms": float(r.get("vibration_rms", 0.0) or 0.0),
                 "acceleration_x": float(r.get("acceleration_x", 0.0) or 0.0),
@@ -511,7 +491,7 @@ def export_telemetry_csv(
     writer = csv.writer(buf)
     writer.writerow([
         "id", "timestamp", "source_mode", "sequence", "commanded_rpm", "actual_rpm",
-        "rpm_deviation", "motor_current", "motor_voltage", "motor_power",
+        "rpm_deviation",
         "temperature", "vibration_rms", "acceleration_x", "acceleration_y", "acceleration_z",
         "pwm_duty", "motor_status", "comm_latency_ms", "human_label",
     ])
@@ -519,7 +499,7 @@ def export_telemetry_csv(
         ts = coerce_utc(r.get("timestamp")) or (r["_id"].generation_time if hasattr(r.get("_id"), "generation_time") else utcnow())
         writer.writerow([
             r.get("reading_id", 0), ts.isoformat(), r.get("source_mode", "HARDWARE"), r.get("sequence", 0), r.get("commanded_rpm", 0.0),
-            r.get("actual_rpm", 0.0), r.get("rpm_deviation", 0.0), r.get("motor_current", 0.0), r.get("motor_voltage", 12.0), r.get("motor_power", 0.0),
+            r.get("actual_rpm", 0.0), r.get("rpm_deviation", 0.0),
             r.get("temperature", 0.0), r.get("vibration_rms", 0.0), r.get("acceleration_x", 0.0), r.get("acceleration_y", 0.0), r.get("acceleration_z", 9.81),
             r.get("pwm_duty", 0), r.get("motor_status", "STOPPED"), r.get("comm_latency_ms", 0.0), r.get("human_label") or "",
         ])
@@ -544,16 +524,13 @@ def label_hardware_observation(req: LabelObservationRequest, db: Database = Depe
     telemetry = {
         "commanded_rpm": row["commanded_rpm"],
         "actual_rpm": row["actual_rpm"],
-        "motor_current": row["motor_current"],
-        "motor_voltage": row["motor_voltage"],
-        "motor_power": row["motor_power"],
         "temperature": row["temperature"],
         "vibration_rms": row["vibration_rms"],
         "acceleration_x": row["acceleration_x"],
         "acceleration_y": row["acceleration_y"],
         "acceleration_z": row["acceleration_z"],
         "pwm_duty": row["pwm_duty"],
-        "sensor_health": {"INA226": "HEALTHY", "MPU6050": "HEALTHY", "DS18B20": "HEALTHY", "A3144": "HEALTHY"},
+        "sensor_health": {"MPU6050": "HEALTHY", "DS18B20": "HEALTHY", "A3144": "HEALTHY"},
     }
     feats = extract_feature_vector(telemetry)
     path = append_hardware_observation(feats, label=req.label, run_id=req.run_id or f"HW-{req.reading_id}")
@@ -852,12 +829,9 @@ def get_calibration(db: Database = Depends(get_db)):
         raise HTTPException(status_code=404, detail="Calibration profile not found")
     return {
         "device_id": cal["device_id"],
-        "ina226_shunt_ohms": cal["ina226_shunt_ohms"],
-        "ina226_max_expected_current_a": cal["ina226_max_expected_current_a"],
         "hall_pulses_per_rev": cal["hall_pulses_per_rev"],
         "max_safe_rpm": cal["max_safe_rpm"],
         "min_safe_rpm": cal["min_safe_rpm"],
-        "max_safe_current_a": cal["max_safe_current_a"],
         "max_safe_temp_c": cal["max_safe_temp_c"],
         "max_safe_vibration_rms": cal["max_safe_vibration_rms"],
         "heartbeat_timeout_sec": cal["heartbeat_timeout_sec"],
@@ -872,12 +846,9 @@ def update_calibration(req: CalibrationUpdateRequest, db: Database = Depends(get
         {
             "$set": {
                 "device_id": settings.device_id,
-                "ina226_shunt_ohms": req.ina226_shunt_ohms,
-                "ina226_max_expected_current_a": req.ina226_max_expected_current_a,
                 "hall_pulses_per_rev": req.hall_pulses_per_rev,
                 "max_safe_rpm": req.max_safe_rpm,
                 "min_safe_rpm": req.min_safe_rpm,
-                "max_safe_current_a": req.max_safe_current_a,
                 "max_safe_temp_c": req.max_safe_temp_c,
                 "max_safe_vibration_rms": req.max_safe_vibration_rms,
                 "heartbeat_timeout_sec": req.heartbeat_timeout_sec,
@@ -893,10 +864,7 @@ def update_calibration(req: CalibrationUpdateRequest, db: Database = Depends(get
         hw_sync = runtime.serial_manager.send_command(
             "SET_CALIBRATION",
             params={
-                "shunt_ohms": req.ina226_shunt_ohms,
-                "max_current_a": req.ina226_max_expected_current_a,
                 "pulses_per_rev": req.hall_pulses_per_rev,
-                "limit_current_a": req.max_safe_current_a,
                 "limit_temp_c": req.max_safe_temp_c,
                 "limit_vib_rms": req.max_safe_vibration_rms,
                 "limit_max_rpm": req.max_safe_rpm,

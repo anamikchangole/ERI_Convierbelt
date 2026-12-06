@@ -119,19 +119,15 @@ def init_db() -> None:
         {
             "$setOnInsert": {
                 "device_id": settings.device_id,
-                "ina226_shunt_ohms": settings.ina226_shunt_resistance_ohms,
-                "ina226_max_expected_current_a": settings.ina226_max_expected_current_a,
                 "hall_pulses_per_rev": 1,
                 "max_safe_rpm": settings.max_safe_rpm,
                 "min_safe_rpm": settings.min_safe_rpm,
-                "max_safe_current_a": settings.max_safe_current_a,
                 "max_safe_temp_c": settings.max_safe_temp_c,
                 "max_safe_vibration_rms": settings.max_safe_vibration_rms,
                 "heartbeat_timeout_sec": settings.heartbeat_timeout_sec,
                 "redundant_sensors_json": {
                     "ds18b20_count": 1,
                     "mpu6050_count": 1,
-                    "independent_current_sensor": False,
                     "independent_belt_rpm_sensor": False,
                 },
                 "updated_at": now,

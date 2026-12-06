@@ -48,8 +48,6 @@ const GPIO_TABLE = [
   { tag: 'TEMP_ONEWIRE', module: 'DS18B20', signal: 'DATA', pin: 'GPIO4', bus: 'OneWire (4.7k pull-up)', dir: 'INPUT' },
   { tag: 'IMU_SDA', module: 'MPU6050', signal: 'SDA', pin: 'GPIO21', bus: 'I2C 0x68', dir: 'BIDIR' },
   { tag: 'IMU_SCL', module: 'MPU6050', signal: 'SCL', pin: 'GPIO22', bus: 'I2C 0x68', dir: 'OUTPUT' },
-  { tag: 'PWR_SDA', module: 'INA226', signal: 'SDA', pin: 'GPIO21', bus: 'I2C 0x40', dir: 'BIDIR' },
-  { tag: 'PWR_SCL', module: 'INA226', signal: 'SCL', pin: 'GPIO22', bus: 'I2C 0x40', dir: 'OUTPUT' },
   { tag: 'HALL_RPM', module: 'A3144', signal: 'OUT', pin: 'GPIO32', bus: 'Hardware ISR (FALLING)', dir: 'INPUT' },
   { tag: 'DRV_RPWM', module: 'BTS7960', signal: 'RPWM', pin: 'GPIO25', bus: 'LEDC 20 kHz PWM', dir: 'OUTPUT' },
   { tag: 'DRV_LPWM', module: 'BTS7960', signal: 'LPWM', pin: 'GPIO26', bus: 'Held 0V (Unidirectional)', dir: 'OUTPUT' },
@@ -66,19 +64,15 @@ export const SettingsPage: React.FC = () => {
   const [section, setSection] = useState<HmiSection>('operator');
 
   const [savedForm, setSavedForm] = useState<any>({
-    ina226_shunt_ohms: 0.1,
-    ina226_max_expected_current_a: 3.2,
     hall_pulses_per_rev: 1,
     max_safe_rpm: 180,
     min_safe_rpm: 20,
-    max_safe_current_a: 3.5,
     max_safe_temp_c: 65,
     max_safe_vibration_rms: 1.8,
     heartbeat_timeout_sec: 5.0,
     redundant_sensors_json: {
       ds18b20_count: 1,
       mpu6050_count: 1,
-      independent_current_sensor: false,
       independent_belt_rpm_sensor: false,
     },
   });
@@ -143,9 +137,6 @@ export const SettingsPage: React.FC = () => {
     URL.revokeObjectURL(url);
   };
 
-  const shuntDropMv = (Number(form.ina226_shunt_ohms || 0) * Number(form.ina226_max_expected_current_a || 0) * 1000).toFixed(1);
-  const maxPowerW = (12.0 * Number(form.max_safe_current_a || 0)).toFixed(1);
-
   const sections: { id: HmiSection; code: string; label: string; icon: React.ComponentType<{ className?: string }> }[] = [
     { id: 'operator', code: '01', label: 'Screen & Language', icon: Monitor },
     { id: 'drive', code: '02', label: 'Motor & Safety Limits', icon: ShieldCheck },
@@ -172,15 +163,6 @@ export const SettingsPage: React.FC = () => {
       unit: 'RPM',
       def: '20.0',
       note: 'Slowest running speed before motor risks stalling',
-    },
-    {
-      tag: 'PROT_MAX_CUR',
-      label: 'Maximum Safe Current (Amps)',
-      key: 'max_safe_current_a',
-      step: '0.1',
-      unit: 'A',
-      def: '3.50',
-      note: 'Stops motor automatically if power draw stays higher than this',
     },
     {
       tag: 'PROT_MAX_TEMP',
@@ -309,12 +291,12 @@ export const SettingsPage: React.FC = () => {
           {/* Compact Envelope Telemetry Summary inside HMI Tree */}
           <div className="mt-3 pt-3 border-t border-slate-100 dark:border-zinc-800 px-2 space-y-2 text-[11px]">
             <div className="flex justify-between text-slate-500 dark:text-zinc-400">
-              <span>Max Power Allowed</span>
-              <span className="font-mono font-semibold text-slate-800 dark:text-zinc-200">{maxPowerW} W</span>
+              <span>Max Safe Speed</span>
+              <span className="font-mono font-semibold text-slate-800 dark:text-zinc-200">{form.max_safe_rpm} RPM</span>
             </div>
             <div className="flex justify-between text-slate-500 dark:text-zinc-400">
-              <span>Sensor Voltage Drop</span>
-              <span className="font-mono font-semibold text-slate-800 dark:text-zinc-200">{shuntDropMv} mV</span>
+              <span>Max Safe Temp</span>
+              <span className="font-mono font-semibold text-slate-800 dark:text-zinc-200">{form.max_safe_temp_c} °C</span>
             </div>
             <div className="flex justify-between text-slate-500 dark:text-zinc-400">
               <span>Auto-Watchdog</span>
@@ -523,10 +505,10 @@ export const SettingsPage: React.FC = () => {
                       02 · Motor &amp; Auto-Stop Safety Limits
                     </h2>
                     <p className="text-[11px] text-slate-500 dark:text-zinc-400">
-                      If current, heat, or vibration crosses these numbers, the ESP32 stops the motor right away—even if the computer disconnects.
+                      If speed, heat, or vibration crosses these numbers, the ESP32 stops the motor right away—even if the computer disconnects.
                     </p>
                   </div>
-                  <span className="pill-indigo font-mono">Max Power: {maxPowerW} W</span>
+                  <span className="pill-indigo font-mono">Max Speed: {form.max_safe_rpm} RPM</span>
                 </div>
 
                 <div className="overflow-x-auto">
@@ -591,7 +573,7 @@ export const SettingsPage: React.FC = () => {
             </div>
           )}
 
-          {/* 03: SENSOR & SHUNT CALIBRATION */}
+          {/* 03: SENSOR CALIBRATION */}
           {section === 'calibration' && (
             <div className="space-y-4">
               <div className="bento-card overflow-hidden">
@@ -601,10 +583,10 @@ export const SettingsPage: React.FC = () => {
                       03 · Sensor Calibration (Match Your Parts)
                     </h2>
                     <p className="text-[11px] text-slate-500 dark:text-zinc-400">
-                      Set the resistor value printed on your INA226 power board (e.g. R100 = 0.1 Ω) and how many magnets are on the shaft.
+                      Configure how many magnets are mounted on the drive shaft for the A3144 Hall speed sensor.
                     </p>
                   </div>
-                  <span className="pill-green font-mono">Sensor Drop @ Max: {shuntDropMv} mV</span>
+                  <span className="pill-green font-mono">{form.hall_pulses_per_rev} PPR</span>
                 </div>
 
                 <div className="overflow-x-auto">
@@ -618,34 +600,6 @@ export const SettingsPage: React.FC = () => {
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100 dark:divide-zinc-800">
-                      <tr>
-                        <td className="py-3 px-4 font-mono font-semibold text-[#4F39F6] dark:text-indigo-400">INA226_SHUNT_R</td>
-                        <td className="py-3 px-4 font-semibold text-slate-900 dark:text-white">Shunt Resistor Value (e.g. R100 = 0.100 Ω)</td>
-                        <td className="py-3 px-4">
-                          <input
-                            type="number"
-                            step="0.001"
-                            value={form.ina226_shunt_ohms}
-                            onChange={(e) => setForm({ ...form, ina226_shunt_ohms: Number(e.target.value) })}
-                            className="w-28 bg-white dark:bg-black border border-slate-200 dark:border-zinc-700 px-2.5 py-1.5 rounded-lg font-mono text-xs font-bold text-slate-900 dark:text-white"
-                          />
-                        </td>
-                        <td className="py-3 px-4 font-mono">Ω</td>
-                      </tr>
-                      <tr>
-                        <td className="py-3 px-4 font-mono font-semibold text-[#4F39F6] dark:text-indigo-400">INA226_IMAX</td>
-                        <td className="py-3 px-4 font-semibold text-slate-900 dark:text-white">Max Expected Current (Calibration LSB)</td>
-                        <td className="py-3 px-4">
-                          <input
-                            type="number"
-                            step="0.1"
-                            value={form.ina226_max_expected_current_a}
-                            onChange={(e) => setForm({ ...form, ina226_max_expected_current_a: Number(e.target.value) })}
-                            className="w-28 bg-white dark:bg-black border border-slate-200 dark:border-zinc-700 px-2.5 py-1.5 rounded-lg font-mono text-xs font-bold text-slate-900 dark:text-white"
-                          />
-                        </td>
-                        <td className="py-3 px-4 font-mono">A</td>
-                      </tr>
                       <tr>
                         <td className="py-3 px-4 font-mono font-semibold text-[#4F39F6] dark:text-indigo-400">HALL_PPR</td>
                         <td className="py-3 px-4 font-semibold text-slate-900 dark:text-white">A3144 Magnets / Pulses per Revolution</td>
@@ -694,16 +648,6 @@ export const SettingsPage: React.FC = () => {
                         }),
                     },
                     {
-                      label: 'Independent Secondary Current Sensor',
-                      desc: 'Cross-checks INA226 shunt measurements against an external ADC channel',
-                      checked: Boolean(form.redundant_sensors_json?.independent_current_sensor),
-                      toggle: (c: boolean) =>
-                        setForm({
-                          ...form,
-                          redundant_sensors_json: { ...form.redundant_sensors_json, independent_current_sensor: c },
-                        }),
-                    },
-                    {
                       label: 'Independent Belt-Speed Sensor',
                       desc: 'Enables conclusive Belt Slippage diagnosis (Drive RPM vs Belt RPM)',
                       checked: Boolean(form.redundant_sensors_json?.independent_belt_rpm_sensor),
@@ -739,7 +683,7 @@ export const SettingsPage: React.FC = () => {
                     Fixed wiring map so you know exactly where to plug every sensor and the motor driver.
                   </p>
                 </div>
-                <span className="pill-slate font-mono">14 WIRES MAPPED</span>
+                <span className="pill-slate font-mono">12 WIRES MAPPED</span>
               </div>
               <div className="overflow-x-auto">
                 <table className="w-full text-xs">

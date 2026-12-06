@@ -27,7 +27,6 @@ export const SimulatorPage: React.FC<SimulatorPageProps> = ({ simStatus, onRefre
       label: 'Sensor Fault',
       subtypes: [
         { id: 'ds18b20_disconnected', label: 'DS18B20 Disconnected / 85°C Reset' },
-        { id: 'ina226_inconsistent', label: 'INA226 Inconsistent Power (P != V*I)' },
         { id: 'mpu6050_disconnected', label: 'MPU6050 Disconnected / Zero Vector' },
         { id: 'a3144_missing_pulses', label: 'A3144 Hall Missing Pulses' },
       ],
@@ -51,7 +50,6 @@ export const SimulatorPage: React.FC<SimulatorPageProps> = ({ simStatus, onRefre
   const [loadFactor, setLoadFactor] = useState(1.0);
   const [ambientTemp, setAmbientTemp] = useState(30);
   const [vibMult, setVibMult] = useState(1.0);
-  const [voltage, setVoltage] = useState(12.0);
 
   useEffect(() => {
     if (catalog[scenario]?.subtypes?.length) {
@@ -67,7 +65,6 @@ export const SimulatorPage: React.FC<SimulatorPageProps> = ({ simStatus, onRefre
     load_factor: loadFactor,
     ambient_temp_c: ambientTemp,
     vibration_multiplier: vibMult,
-    supply_voltage_v: voltage,
   };
 
   const handleStart = async () => {
@@ -178,7 +175,6 @@ export const SimulatorPage: React.FC<SimulatorPageProps> = ({ simStatus, onRefre
             { label: 'Weight / Load on Belt', val: `${loadFactor.toFixed(2)}x`, min: 0.6, max: 2.5, step: 0.1, raw: loadFactor, set: setLoadFactor },
             { label: 'Extra Shaking / Vibration', val: `${vibMult.toFixed(2)}x`, min: 0.5, max: 3.0, step: 0.1, raw: vibMult, set: setVibMult },
             { label: 'Room Temperature', val: `${ambientTemp} °C`, min: 20, max: 55, step: 1, raw: ambientTemp, set: setAmbientTemp },
-            { label: 'Battery / Power Voltage', val: `${voltage.toFixed(1)} V`, min: 9.0, max: 13.5, step: 0.1, raw: voltage, set: setVoltage },
           ].map((ctl) => (
             <div key={ctl.label} className="space-y-1">
               <div className="flex justify-between text-xs text-slate-600 dark:text-slate-300">

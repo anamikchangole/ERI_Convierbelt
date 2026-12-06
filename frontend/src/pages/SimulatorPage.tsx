@@ -59,10 +59,6 @@ export const SimulatorPage: React.FC<SimulatorPageProps> = ({
   );
   const [scenario, setScenario] = useState<string>('NORMAL');
   const [subtype, setSubtype] = useState<string>('nominal_run');
-  const [cmdRpm, setCmdRpm] = useState(35);
-  const [loadFactor, setLoadFactor] = useState(1.0);
-  const [ambientTemp, setAmbientTemp] = useState(30);
-  const [vibMult, setVibMult] = useState(1.0);
   const [actionMsg, setActionMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [countdownMs, setCountdownMs] = useState<number>(hardwareDemo?.remaining_ms ?? 0);
@@ -89,10 +85,10 @@ export const SimulatorPage: React.FC<SimulatorPageProps> = ({
   }, [scenario]);
 
   const paramsPayload = {
-    commanded_rpm: cmdRpm,
-    load_factor: loadFactor,
-    ambient_temp_c: ambientTemp,
-    vibration_multiplier: vibMult,
+    commanded_rpm: 35,
+    load_factor: 1.0,
+    ambient_temp_c: 30,
+    vibration_multiplier: 1.0,
   };
 
   const hwConnected = Boolean(liveState?.hardware_connection?.connected || hardwareDemo?.hardware_connected);
@@ -435,9 +431,8 @@ export const SimulatorPage: React.FC<SimulatorPageProps> = ({
         )}
       </div>
 
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
-        <div className="scada-card p-5 space-y-4">
-          <h2 className="text-sm font-semibold text-slate-900 dark:text-white">Step 1: Choose What You Want to Test</h2>
+      <div className="scada-card p-5 space-y-4">
+        <h2 className="text-sm font-semibold text-slate-900 dark:text-white">Choose Scenario &amp; Manual Controls</h2>
 
           <div className="grid grid-cols-2 gap-2.5">
             {Object.entries(catalog).map(([key, cfg]: [string, any]) => (
@@ -498,40 +493,12 @@ export const SimulatorPage: React.FC<SimulatorPageProps> = ({
                 <StepForward className="w-3.5 h-3.5" /> Step 1 Second
               </button>
             )}
-            <button
-              onClick={handleStop}
-              className="px-3.5 py-2 bg-red-600 hover:bg-red-500 text-white text-xs font-medium rounded-lg inline-flex items-center gap-1.5 shadow-sm"
-            >
-              <Square className="w-3.5 h-3.5" /> {mode === 'HARDWARE_DEMO' ? 'Stop Simulation' : 'Stop Test'}
-            </button>
-          </div>
-        </div>
-
-        <div className="scada-card p-5 space-y-4">
-          <h2 className="text-sm font-semibold text-slate-900 dark:text-white">Step 2: Adjust Simulated Belt Conditions</h2>
-
-          {[
-            { label: 'Target Belt Speed', val: `${cmdRpm} RPM`, min: 30, max: 175, step: 5, raw: cmdRpm, set: setCmdRpm },
-            { label: 'Weight / Load on Belt', val: `${loadFactor.toFixed(2)}x`, min: 0.6, max: 2.5, step: 0.1, raw: loadFactor, set: setLoadFactor },
-            { label: 'Extra Shaking / Vibration', val: `${vibMult.toFixed(2)}x`, min: 0.5, max: 3.0, step: 0.1, raw: vibMult, set: setVibMult },
-            { label: 'Room Temperature', val: `${ambientTemp} °C`, min: 20, max: 55, step: 1, raw: ambientTemp, set: setAmbientTemp },
-          ].map((ctl) => (
-            <div key={ctl.label} className="space-y-1">
-              <div className="flex justify-between text-xs text-slate-600 dark:text-slate-300">
-                <span>{ctl.label}</span>
-                <span className="font-mono font-semibold text-[#4F39F6] dark:text-indigo-400">{ctl.val}</span>
-              </div>
-              <input
-                type="range"
-                min={ctl.min}
-                max={ctl.max}
-                step={ctl.step}
-                value={ctl.raw}
-                onChange={(e) => ctl.set(Number(e.target.value))}
-                className="w-full accent-[#4F39F6]"
-              />
-            </div>
-          ))}
+          <button
+            onClick={handleStop}
+            className="px-3.5 py-2 bg-red-600 hover:bg-red-500 text-white text-xs font-medium rounded-lg inline-flex items-center gap-1.5 shadow-sm"
+          >
+            <Square className="w-3.5 h-3.5" /> {mode === 'HARDWARE_DEMO' ? 'Stop Simulation' : 'Stop Test'}
+          </button>
         </div>
       </div>
     </div>

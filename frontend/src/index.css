@@ -1,0 +1,95 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: #d4d4d8 #f5f6fa;
+  }
+  html.dark * {
+    scrollbar-color: #27272a #000000;
+  }
+  body {
+    background-color: #f5f6fa;
+    color: #18181b;
+    font-family: 'Plus Jakarta Sans', 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+    font-feature-settings: "tnum" on, "lnum" on;
+    transition: background-color 150ms ease, color 150ms ease;
+  }
+  html.dark body {
+    background-color: #000000;
+    color: #f4f4f5;
+  }
+}
+
+.bento-card {
+  @apply bg-white dark:bg-[#111113] border border-slate-200/70 dark:border-zinc-800 rounded-[22px] shadow-[0_6px_24px_rgba(15,23,42,0.03)] dark:shadow-none;
+}
+
+.bento-hero-card {
+  background: linear-gradient(145deg, #5b45ff 0%, #4b34f3 60%, #422ce6 100%);
+  @apply text-white rounded-[22px] shadow-[0_12px_28px_rgba(79,57,246,0.28)];
+}
+
+.scada-card {
+  @apply bg-white dark:bg-[#111113] border border-slate-200/70 dark:border-zinc-800 rounded-[22px] shadow-[0_6px_24px_rgba(15,23,42,0.03)] dark:shadow-none;
+}
+
+.scada-label {
+  @apply text-xs font-medium text-slate-500 dark:text-zinc-400;
+}
+
+.scada-value {
+  @apply font-sans text-[28px] font-bold text-[#18181B] dark:text-white tabular-nums tracking-tight leading-none;
+}
+
+.scada-btn-primary {
+  @apply px-4 py-2 bg-[#26272B] hover:bg-black dark:bg-white dark:hover:bg-zinc-200 disabled:opacity-40 disabled:cursor-not-allowed text-white dark:text-black text-xs font-semibold rounded-full transition-colors inline-flex items-center gap-1.5 shadow-sm;
+}
+
+.scada-btn-accent {
+  @apply px-4 py-2 bg-[#4F39F6] hover:bg-[#422ce6] disabled:opacity-40 disabled:cursor-not-allowed text-white text-xs font-semibold rounded-full transition-colors inline-flex items-center gap-1.5 shadow-sm;
+}
+
+.scada-btn-secondary {
+  @apply px-4 py-2 bg-white dark:bg-zinc-900 hover:bg-slate-50 dark:hover:bg-zinc-800 disabled:opacity-40 disabled:cursor-not-allowed border border-slate-200/90 dark:border-zinc-800 text-slate-700 dark:text-zinc-200 text-xs font-semibold rounded-full transition-colors inline-flex items-center gap-1.5;
+}
+
+.scada-input {
+  @apply bg-white dark:bg-[#09090b] border border-slate-200/90 dark:border-zinc-800 focus:border-[#4F39F6] focus:ring-2 focus:ring-[#4F39F6]/15 focus:outline-none px-3.5 py-2 text-xs font-medium rounded-xl text-slate-800 dark:text-zinc-100;
+}
+
+.circle-arrow-dark {
+  @apply w-9 h-9 rounded-full bg-[#26272B] hover:bg-black dark:bg-zinc-800 dark:hover:bg-zinc-700 text-white flex items-center justify-center transition-colors shrink-0;
+}
+
+.circle-arrow-light {
+  @apply w-8 h-8 rounded-full bg-white dark:bg-zinc-900 border border-slate-200/90 dark:border-zinc-800 hover:bg-slate-50 dark:hover:bg-zinc-800 text-slate-700 dark:text-zinc-200 flex items-center justify-center transition-colors shrink-0;
+}
+
+.pill-green {
+  @apply inline-flex items-center gap-1 px-2.5 py-0.5 text-[11px] font-semibold rounded-full bg-emerald-100/80 dark:bg-emerald-500/20 text-emerald-700 dark:text-emerald-300;
+}
+
+.pill-amber {
+  @apply inline-flex items-center gap-1 px-2.5 py-0.5 text-[11px] font-semibold rounded-full bg-amber-100/90 dark:bg-amber-500/20 text-amber-800 dark:text-amber-300;
+}
+
+.pill-red {
+  @apply inline-flex items-center gap-1 px-2.5 py-0.5 text-[11px] font-semibold rounded-full bg-rose-100/90 dark:bg-rose-500/20 text-rose-700 dark:text-rose-300;
+}
+
+.pill-indigo {
+  @apply inline-flex items-center gap-1 px-2.5 py-0.5 text-[11px] font-semibold rounded-full bg-indigo-50 dark:bg-[#4F39F6]/25 text-[#4F39F6] dark:text-indigo-300;
+}
+
+.pill-slate {
+  @apply inline-flex items-center gap-1 px-2.5 py-0.5 text-[11px] font-semibold rounded-full bg-slate-100 dark:bg-zinc-800 text-slate-600 dark:text-zinc-300;
+}
+
+html[data-density="compact"] .bento-card,
+html[data-density="compact"] .bento-hero-card,
+html[data-density="compact"] .scada-card {
+  padding: 0.875rem !important;
+}

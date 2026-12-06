@@ -1,0 +1,257 @@
+import React, { useEffect, useState } from 'react';
+import { Play, RefreshCw, RotateCcw, Square, Unplug, Usb } from 'lucide-react';
+import { SectionGuide } from '../components/SectionGuide';
+import { api } from '../services/api';
+import { LiveState } from '../types/conveyor';
+
+interface ConveyorControlPageProps {
+  liveState: LiveState | null;
+  simActive: boolean;
+  onRefresh: () => void;
+}
+
+export const ConveyorControlPage: React.FC<ConveyorControlPageProps> = ({
+  liveState,
+  simActive,
+  onRefresh,
+}) => {
+  const [ports, setPorts] = useState<any[]>([]);
+  const [selectedPort, setSelectedPort] = useState('AUTO');
+  const [targetRpm, setTargetRpm] = useState(100);
+  const [ackBanner, setAckBanner] = useState<{ status: string; detail: string; cmd_id?: string } | null>(null);
+  const [cmdLogs, setCmdLogs] = useState<any[]>([]);
+
+  const loadPortsAndLogs = async () => {
+    try {
+      const [pRes, lRes] = await Promise.all([api.listPorts(), api.listCommandLogs()]);
+      setPorts(pRes.ports || []);
+      setCmdLogs(lRes.items || []);
+    } catch {
+      // ignore
+    }
+  };
+
+  useEffect(() => {
+    loadPortsAndLogs();
+  }, []);
+
+  const hwConnected = liveState?.hardware_connection?.connected || false;
+  const faultLatched = liveState?.telemetry?.fault_latched || false;
+  const mode = simActive ? 'SIMULATION' : 'HARDWARE';
+  const canStart = (simActive || hwConnected) && !faultLatched;
+
+  const execCommand = async (cmd: string, rpm?: number) => {
+    try {
+      const res = await api.sendCommand({ cmd, target_rpm: rpm, mode });
+      setAckBanner({
+        status: res.status || (res.accepted ? 'OK' : 'REJECTED'),
+        detail: res.detail || 'Command processed',
+        cmd_id: res.cmd_id,
+      });
+      loadPortsAndLogs();
+      onRefresh();
+    } catch (e: any) {
+      setAckBanner({ status: 'ERROR', detail: e.message });
+    }
+  };
+
+  const handleConnect = async () => {
+    const res = await api.connectSerial(selectedPort);
+    setAckBanner({
+      status: res.connected ? 'CONNECTED' : 'FAILED',
+      detail: res.connected ? `Connected to ${res.port} at ${res.baud_rate} baud` : res.error || 'Connection failed',
+    });
+    loadPortsAndLogs();
+    onRefresh();
+  };
+
+  const handleDisconnect = async () => {
+    await api.disconnectSerial();
+    setAckBanner({ status: 'DISCONNECTED', detail: 'ESP32 serial connection closed.' });
+    onRefresh();
+  };
+
+  return (
+    <div className="space-y-5">
+      <SectionGuide
+        title="Motor Control & Hardware Connection"
+        useText="Lets you plug in and connect your physical ESP32 board over USB, pick a belt speed, and safely Start, Stop, or Reset the conveyor motor."
+        workingText="Finds your Mac USB serial port automatically. For safety, Start Motor is locked when the ESP32 is disconnected or when a fault is latched—you must click Reset Fault first, then Start Motor."
+      />
+
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+        <div className="scada-card p-5 space-y-4">
+          <div className="flex items-center justify-between">
+            <div>
+              <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
+                Step 1: Connect ESP32 USB Cable
+              </h2>
+              <p className="text-xs text-slate-500 dark:text-zinc-400">
+                Plug ESP32 into MacBook USB, click Scan Ports, then click Connect.
+              </p>
+            </div>
+            <button onClick={loadPortsAndLogs} className="scada-btn-secondary">
+              <RefreshCw className="w-3.5 h-3.5" /> Scan Ports
+            </button>
+          </div>
+
+          <div className="flex flex-wrap gap-2">
+            <select
+              value={selectedPort}
+              onChange={(e) => setSelectedPort(e.target.value)}
+              className="scada-input flex-1 min-w-[220px]"
+            >
+              <option value="AUTO">Auto-Find ESP32 Port (/dev/cu.*)</option>
+              {ports.map((p) => (
+                <option key={p.port} value={p.port}>
+                  {p.port} — {p.description}
+                </option>
+              ))}
+            </select>
+
+            {!hwConnected ? (
+              <button onClick={handleConnect} className="scada-btn-primary">
+                <Usb className="w-3.5 h-3.5" /> Connect
+              </button>
+            ) : (
+              <button onClick={handleDisconnect} className="scada-btn-secondary">
+                <Unplug className="w-3.5 h-3.5" /> Disconnect
+              </button>
+            )}
+          </div>
+
+          <div className="p-3 bg-slate-50 dark:bg-zinc-900 border border-slate-200/80 dark:border-zinc-800 rounded-lg text-xs flex items-center justify-between">
+            <span className="text-slate-500 dark:text-zinc-400 font-medium">Hardware Link</span>
+            <span className={hwConnected ? 'pill-green' : 'pill-slate'}>
+              {hwConnected
+                ? `Connected: ${liveState?.hardware_connection?.port}`
+                : 'Not Connected'}
+            </span>
+          </div>
+        </div>
+
+        <div className="scada-card p-5 space-y-4">
+          <div className="flex items-center justify-between">
+            <div>
+              <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
+                Step 2: Run &amp; Control the Motor
+              </h2>
+              <p className="text-xs text-slate-500 dark:text-zinc-400">
+                Motor never starts automatically—you stay in full control.
+              </p>
+            </div>
+            <span className={simActive ? 'pill-amber' : 'pill-indigo'}>{mode} MODE</span>
+          </div>
+
+          <div className="space-y-1.5">
+            <div className="flex justify-between text-xs font-medium text-slate-600 dark:text-zinc-300">
+              <span>Desired Speed: <strong className="font-mono text-slate-900 dark:text-white">{targetRpm} RPM</strong></span>
+              <span className="font-mono text-slate-500 dark:text-zinc-400">Power: {Math.round((targetRpm / 180) * 100)}%</span>
+            </div>
+            <input
+              type="range"
+              min={20}
+              max={180}
+              step={5}
+              value={targetRpm}
+              onChange={(e) => setTargetRpm(Number(e.target.value))}
+              className="w-full accent-[#4F39F6]"
+            />
+          </div>
+
+          <div className="flex flex-wrap gap-2">
+            <button
+              disabled={!canStart}
+              onClick={() => execCommand('START_MOTOR', targetRpm)}
+              className="px-3.5 py-2 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 disabled:cursor-not-allowed text-white text-xs font-medium rounded-full inline-flex items-center gap-1.5 shadow-sm"
+            >
+              <Play className="w-3.5 h-3.5" /> Start Motor
+            </button>
+            <button
+              disabled={!simActive && !hwConnected}
+              onClick={() => execCommand('SET_SPEED', targetRpm)}
+              className="scada-btn-primary"
+            >
+              Update Speed
+            </button>
+            <button
+              disabled={!simActive && !hwConnected}
+              onClick={() => execCommand('STOP_MOTOR')}
+              className="px-3.5 py-2 bg-red-600 hover:bg-red-500 disabled:opacity-40 text-white text-xs font-medium rounded-full inline-flex items-center gap-1.5 shadow-sm"
+            >
+              <Square className="w-3.5 h-3.5" /> Stop Motor
+            </button>
+            <button
+              onClick={() => execCommand('RESET_FAULT')}
+              className="px-3.5 py-2 bg-amber-500 hover:bg-amber-400 text-white text-xs font-medium rounded-full inline-flex items-center gap-1.5 shadow-sm"
+            >
+              <RotateCcw className="w-3.5 h-3.5" /> Reset Fault
+            </button>
+          </div>
+
+          {faultLatched && (
+            <div className="text-xs text-red-700 dark:text-rose-300 bg-red-50 dark:bg-rose-500/15 border border-red-200 dark:border-rose-500/30 px-3 py-2 rounded-lg">
+              Motor is locked due to a fault. Click <strong>Reset Fault</strong> first, then click <strong>Start Motor</strong>.
+            </div>
+          )}
+        </div>
+      </div>
+
+      {ackBanner && (
+        <div className="scada-card p-3.5 flex items-center justify-between text-xs">
+          <div className="flex items-center gap-2.5">
+            <span className="pill-indigo">{ackBanner.status}</span>
+            <span className="text-slate-700 dark:text-zinc-200">{ackBanner.detail}</span>
+          </div>
+          {ackBanner.cmd_id && <span className="font-mono text-slate-400">{ackBanner.cmd_id}</span>}
+        </div>
+      )}
+
+      <div className="scada-card p-5">
+        <div className="mb-3">
+          <h3 className="text-sm font-semibold text-slate-900 dark:text-white">Recent Commands Sent</h3>
+          <p className="text-[11px] text-slate-500 dark:text-zinc-400">
+            Shows every Start, Stop, Speed, or Reset command and whether the security check and ESP32 accepted it.
+          </p>
+        </div>
+        <div className="overflow-x-auto">
+          <table className="w-full text-xs">
+            <thead>
+              <tr className="text-slate-500 dark:text-zinc-400 bg-slate-50 dark:bg-zinc-900 border-y border-slate-200 dark:border-zinc-800 text-left">
+                <th className="py-2.5 px-3 font-medium">Time</th>
+                <th className="py-2.5 px-3 font-medium">Command</th>
+                <th className="py-2.5 px-3 font-medium">Mode</th>
+                <th className="py-2.5 px-3 font-medium">Security Check</th>
+                <th className="py-2.5 px-3 font-medium">Result</th>
+                <th className="py-2.5 px-3 font-medium">Message</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100 dark:divide-zinc-800">
+              {cmdLogs.slice(0, 12).map((c) => (
+                <tr key={c.cmd_id} className="text-slate-700 dark:text-zinc-300 hover:bg-slate-50/70 dark:hover:bg-zinc-900/50">
+                  <td className="py-2.5 px-3 font-mono text-slate-500 dark:text-zinc-400">{new Date(c.timestamp).toLocaleTimeString()}</td>
+                  <td className="py-2.5 px-3 font-mono font-medium text-slate-900 dark:text-white">{c.command}</td>
+                  <td className="py-2.5 px-3">{c.source_mode}</td>
+                  <td className="py-2.5 px-3">{c.auth_verified ? 'Passed' : 'Blocked'}</td>
+                  <td className="py-2.5 px-3">
+                    <span className={c.ack_status === 'OK' ? 'pill-green' : c.ack_status === 'REJECTED' ? 'pill-red' : 'pill-amber'}>
+                      {c.ack_status}
+                    </span>
+                  </td>
+                  <td className="py-2.5 px-3 text-slate-500 dark:text-zinc-400 truncate max-w-md">{c.ack_detail}</td>
+                </tr>
+              ))}
+              {cmdLogs.length === 0 && (
+                <tr>
+                  <td colSpan={6} className="py-8 text-center text-slate-400">
+                    No commands sent yet.
+                  </td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  );
+};

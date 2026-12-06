@@ -1,0 +1,280 @@
+import glob
+import json
+import queue
+import threading
+import time
+import uuid
+from dataclasses import dataclass, field
+from typing import Any, Callable, Dict, List, Optional
+
+import serial
+import serial.tools.list_ports
+
+from backend.config import settings
+
+
+@dataclass
+class PendingAck:
+    cmd_id: str
+    event: threading.Event = field(default_factory=threading.Event)
+    status: str = "TIMEOUT"
+    detail: str = "No acknowledgement received within timeout"
+    sent_at: float = field(default_factory=time.perf_counter)
+    latency_ms: float = 0.0
+
+
+class SerialManager:
+    """Manages macOS USB serial auto-discovery, manual port selection,
+    non-blocking newline-delimited JSON telemetry reading, and validated
+    command dispatch with ACK tracking and heartbeat monitoring.
+    """
+
+    def __init__(self, on_telemetry: Optional[Callable[[Dict[str, Any]], None]] = None):
+        self.on_telemetry = on_telemetry
+        self._serial: Optional[serial.Serial] = None
+        self._port: Optional[str] = None
+        self._baud: int = settings.serial_baud_rate
+        self._running = False
+        self._reader_thread: Optional[threading.Thread] = None
+        self._heartbeat_thread: Optional[threading.Thread] = None
+        self._write_lock = threading.Lock()
+        self._ack_lock = threading.Lock()
+        self._pending_acks: Dict[str, PendingAck] = {}
+        self._cmd_seq: int = 0
+        self._last_rx_time: float = 0.0
+        self._last_error: Optional[str] = None
+        self._rx_count: int = 0
+        self._raw_event_queue: queue.Queue = queue.Queue(maxsize=200)
+
+    @staticmethod
+    def discover_ports() -> List[Dict[str, str]]:
+        """Discover macOS serial ports matching ESP32 USB-UART drivers."""
+        matched_paths: List[str] = []
+        for pattern in settings.serial_discovery_patterns:
+            matched_paths.extend(sorted(glob.glob(pattern)))
+
+        ports_info: List[Dict[str, str]] = []
+        seen = set()
+        for p in serial.tools.list_ports.comports():
+            if p.device in seen:
+                continue
+            is_esp_candidate = any(
+                p.device.startswith(pat.replace("*", ""))
+                for pat in settings.serial_discovery_patterns
+            )
+            if is_esp_candidate or "USB" in (p.description or "").upper() or "UART" in (p.description or "").upper():
+                seen.add(p.device)
+                ports_info.append({
+                    "port": p.device,
+                    "description": p.description or "USB Serial Device",
+                    "hwid": p.hwid or "",
+                    "preferred": str(is_esp_candidate).lower(),
+                })
+
+        for path in matched_paths:
+            if path not in seen:
+                seen.add(path)
+                ports_info.append({
+                    "port": path,
+                    "description": "macOS USB Serial Port",
+                    "hwid": "",
+                    "preferred": "true",
+                })
+        return ports_info
+
+    @property
+    def is_connected(self) -> bool:
+        return self._serial is not None and self._serial.is_open
+
+    @property
+    def connected_port(self) -> Optional[str]:
+        return self._port if self.is_connected else None
+
+    @property
+    def last_rx_age_sec(self) -> Optional[float]:
+        if self._last_rx_time <= 0:
+            return None
+        return round(time.time() - self._last_rx_time, 3)
+
+    def get_status(self) -> Dict[str, Any]:
+        return {
+            "connected": self.is_connected,
+            "port": self.connected_port,
+            "baud_rate": self._baud,
+            "rx_packets": self._rx_count,
+            "last_rx_age_sec": self.last_rx_age_sec,
+            "last_error": self._last_error,
+        }
+
+    def connect(self, port: Optional[str] = None, baud_rate: Optional[int] = None) -> Dict[str, Any]:
+        self.disconnect()
+        if baud_rate:
+            self._baud = baud_rate
+
+        target_port = port
+        if not target_port or target_port.upper() == "AUTO":
+            candidates = self.discover_ports()
+            if not candidates:
+                self._last_error = "No matching ESP32 USB serial port found (/dev/cu.usbserial*, SLAB_USBtoUART*, wchusbserial*, usbmodem*)"
+                return {"connected": False, "error": self._last_error}
+            target_port = candidates[0]["port"]
+
+        try:
+            self._serial = serial.Serial(
+                port=target_port,
+                baudrate=self._baud,
+                timeout=0.25,
+                write_timeout=1.0,
+            )
+            self._port = target_port
+            self._last_error = None
+            self._last_rx_time = time.time()
+            self._running = True
+
+            self._reader_thread = threading.Thread(
+                target=self._reader_loop, name="esp32-serial-reader", daemon=True
+            )
+            self._reader_thread.start()
+
+            self._heartbeat_thread = threading.Thread(
+                target=self._heartbeat_loop, name="esp32-heartbeat", daemon=True
+            )
+            self._heartbeat_thread.start()
+
+            return {"connected": True, "port": self._port, "baud_rate": self._baud}
+        except Exception as exc:
+            self._last_error = str(exc)
+            self._serial = None
+            self._port = None
+            return {"connected": False, "error": self._last_error}
+
+    def disconnect(self) -> None:
+        self._running = False
+        if self._reader_thread and self._reader_thread.is_alive():
+            self._reader_thread.join(timeout=1.0)
+        if self._heartbeat_thread and self._heartbeat_thread.is_alive():
+            self._heartbeat_thread.join(timeout=1.0)
+        if self._serial:
+            try:
+                if self._serial.is_open:
+                    self._serial.close()
+            except Exception:
+                pass
+        self._serial = None
+        self._port = None
+
+    def send_command(
+        self,
+        cmd: str,
+        params: Optional[Dict[str, Any]] = None,
+        auth_token: Optional[str] = None,
+        wait_for_ack: bool = True,
+        timeout_sec: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        if not self.is_connected or self._serial is None:
+            return {
+                "cmd_id": None,
+                "seq": self._cmd_seq,
+                "status": "DISCONNECTED",
+                "detail": "ESP32 serial port is not connected",
+                "latency_ms": 0.0,
+            }
+
+        self._cmd_seq += 1
+        cmd_id = f"CMD-{uuid.uuid4().hex[:10].upper()}"
+        payload: Dict[str, Any] = {
+            "cmd_id": cmd_id,
+            "seq": self._cmd_seq,
+            "cmd": cmd,
+            "auth_token": auth_token or settings.operator_session_token,
+        }
+        if params:
+            payload.update(params)
+
+        pending = PendingAck(cmd_id=cmd_id)
+        if wait_for_ack:
+            with self._ack_lock:
+                self._pending_acks[cmd_id] = pending
+
+        raw_line = json.dumps(payload, separators=(",", ":")) + "\n"
+        try:
+            with self._write_lock:
+                self._serial.write(raw_line.encode("utf-8"))
+                self._serial.flush()
+        except Exception as exc:
+            with self._ack_lock:
+                self._pending_acks.pop(cmd_id, None)
+            self._last_error = str(exc)
+            return {
+                "cmd_id": cmd_id,
+                "seq": self._cmd_seq,
+                "status": "WRITE_ERROR",
+                "detail": str(exc),
+                "latency_ms": 0.0,
+            }
+
+        if not wait_for_ack:
+            return {
+                "cmd_id": cmd_id,
+                "seq": self._cmd_seq,
+                "status": "SENT",
+                "detail": "Dispatched without blocking ACK",
+                "latency_ms": 0.0,
+            }
+
+        wait_time = timeout_sec or settings.command_ack_timeout_sec
+        pending.event.wait(timeout=wait_time)
+        with self._ack_lock:
+            self._pending_acks.pop(cmd_id, None)
+
+        return {
+            "cmd_id": cmd_id,
+            "seq": self._cmd_seq,
+            "status": pending.status,
+            "detail": pending.detail,
+            "latency_ms": round(pending.latency_ms, 2),
+        }
+
+    def _heartbeat_loop(self) -> None:
+        while self._running and self.is_connected:
+            time.sleep(1.5)
+            if not self._running or not self.is_connected:
+                break
+            self.send_command("HEARTBEAT", wait_for_ack=False)
+
+    def _reader_loop(self) -> None:
+        while self._running and self._serial and self._serial.is_open:
+            try:
+                raw = self._serial.readline()
+                if not raw:
+                    continue
+                line = raw.decode("utf-8", errors="replace").strip()
+                if not line or not line.startswith("{"):
+                    continue
+                packet = json.loads(line)
+                self._last_rx_time = time.time()
+                pkt_type = packet.get("type", "telemetry")
+
+                if pkt_type == "ack":
+                    cmd_id = packet.get("cmd_id")
+                    with self._ack_lock:
+                        pending = self._pending_acks.get(cmd_id)
+                        if pending:
+                            pending.status = packet.get("status", "OK")
+                            pending.detail = packet.get("detail", "")
+                            pending.latency_ms = (time.perf_counter() - pending.sent_at) * 1000.0
+                            pending.event.set()
+                elif pkt_type == "telemetry":
+                    self._rx_count += 1
+                    packet["_received_at"] = self._last_rx_time
+                    if self.on_telemetry:
+                        self.on_telemetry(packet)
+            except json.JSONDecodeError:
+                continue
+            except serial.SerialException as exc:
+                self._last_error = f"Serial read error: {exc}"
+                self._running = False
+                break
+            except Exception as exc:
+                self._last_error = str(exc)
+                time.sleep(0.05)

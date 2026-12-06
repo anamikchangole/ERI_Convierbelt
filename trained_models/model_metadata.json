@@ -1,18 +1,22 @@
 {
-  "model_version": "rf-iso-20261206074047",
-  "trained_at": "2026-12-06T07:40:48.052152+00:00",
+  "model_version": "rf-iso-20261206074628",
+  "trained_at": "2026-12-06T07:46:28.458964+00:00",
   "feature_names": [
     "commanded_rpm",
     "actual_rpm",
     "rpm_deviation",
     "rpm_ratio",
+    "rpm_loss_pct",
     "temperature",
     "temp_rate_of_change",
     "vibration_rms",
+    "vib_per_100rpm",
+    "thermal_vib_ratio",
     "acceleration_x",
     "acceleration_y",
     "acceleration_z",
     "accel_lateral_mag",
+    "accel_gravity_err",
     "pwm_duty",
     "sensor_health_score",
     "comm_verified"
@@ -27,17 +31,18 @@
     "Normal",
     "Sensor Fault"
   ],
-  "split_method": "GroupShuffleSplit by run_id (75% train / 25% test, zero run leakage)",
+  "split_method": "StratifiedGroupKFold (4-fold by run_id, zero run leakage)",
   "synthetic_validation": {
-    "train_samples": 1620,
-    "test_samples": 540,
-    "accuracy": 0.9556,
-    "precision_weighted": 0.9559,
-    "recall_weighted": 0.9556,
-    "f1_weighted": 0.9548,
+    "train_samples": 4800,
+    "test_samples": 1600,
+    "accuracy": 0.9994,
+    "cv_mean_accuracy": 0.9981,
+    "precision_weighted": 0.9994,
+    "recall_weighted": 0.9994,
+    "f1_weighted": 0.9994,
     "confusion_matrix": [
       [
-        90,
+        200,
         0,
         0,
         0,
@@ -48,7 +53,7 @@
       ],
       [
         0,
-        30,
+        200,
         0,
         0,
         0,
@@ -59,18 +64,8 @@
       [
         0,
         0,
-        58,
-        13,
-        4,
+        200,
         0,
-        0,
-        0
-      ],
-      [
-        0,
-        0,
-        7,
-        68,
         0,
         0,
         0,
@@ -80,8 +75,18 @@
         0,
         0,
         0,
+        200,
         0,
-        45,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        1,
+        0,
+        199,
         0,
         0,
         0
@@ -92,7 +97,7 @@
         0,
         0,
         0,
-        45,
+        200,
         0,
         0
       ],
@@ -103,7 +108,7 @@
         0,
         0,
         0,
-        90,
+        200,
         0
       ],
       [
@@ -114,7 +119,7 @@
         0,
         0,
         0,
-        90
+        200
       ]
     ],
     "per_class": {
@@ -122,62 +127,62 @@
         "precision": 1.0,
         "recall": 1.0,
         "f1-score": 1.0,
-        "support": 90.0
+        "support": 200.0
       },
       "Cyberattack": {
         "precision": 1.0,
         "recall": 1.0,
         "f1-score": 1.0,
-        "support": 30.0
+        "support": 200.0
       },
       "Mechanical Friction": {
-        "precision": 0.8923076923076924,
-        "recall": 0.7733333333333333,
-        "f1-score": 0.8285714285714286,
-        "support": 75.0
+        "precision": 0.9950248756218906,
+        "recall": 1.0,
+        "f1-score": 0.9975062344139651,
+        "support": 200.0
       },
       "Mechanical Overload": {
-        "precision": 0.8395061728395061,
-        "recall": 0.9066666666666666,
-        "f1-score": 0.8717948717948718,
-        "support": 75.0
+        "precision": 1.0,
+        "recall": 1.0,
+        "f1-score": 1.0,
+        "support": 200.0
       },
       "Motor Overheating": {
-        "precision": 0.9183673469387755,
-        "recall": 1.0,
-        "f1-score": 0.9574468085106383,
-        "support": 45.0
+        "precision": 1.0,
+        "recall": 0.995,
+        "f1-score": 0.9974937343358395,
+        "support": 200.0
       },
       "Motor Stall": {
         "precision": 1.0,
         "recall": 1.0,
         "f1-score": 1.0,
-        "support": 45.0
+        "support": 200.0
       },
       "Normal": {
         "precision": 1.0,
         "recall": 1.0,
         "f1-score": 1.0,
-        "support": 90.0
+        "support": 200.0
       },
       "Sensor Fault": {
         "precision": 1.0,
         "recall": 1.0,
         "f1-score": 1.0,
-        "support": 90.0
+        "support": 200.0
       },
-      "accuracy": 0.9555555555555556,
+      "accuracy": 0.999375,
       "macro avg": {
-        "precision": 0.9562726515107467,
-        "recall": 0.96,
-        "f1-score": 0.9572266386096173,
-        "support": 540.0
+        "precision": 0.9993781094527363,
+        "recall": 0.999375,
+        "f1-score": 0.9993749960937256,
+        "support": 1600.0
       },
       "weighted avg": {
-        "precision": 0.9559492046264533,
-        "recall": 0.9555555555555556,
-        "f1-score": 0.9548381090934283,
-        "support": 540.0
+        "precision": 0.9993781094527364,
+        "recall": 0.999375,
+        "f1-score": 0.9993749960937257,
+        "support": 1600.0
       }
     }
   },
@@ -188,19 +193,23 @@
     "note": "No labelled physical ESP32 hardware observations recorded yet."
   },
   "feature_importances": {
-    "commanded_rpm": 0.0311,
-    "actual_rpm": 0.0589,
-    "rpm_deviation": 0.1051,
-    "rpm_ratio": 0.1157,
-    "temperature": 0.1027,
-    "temp_rate_of_change": 0.1193,
-    "vibration_rms": 0.1937,
-    "acceleration_x": 0.0157,
-    "acceleration_y": 0.013,
-    "acceleration_z": 0.013,
-    "accel_lateral_mag": 0.0417,
-    "pwm_duty": 0.0269,
-    "sensor_health_score": 0.0911,
-    "comm_verified": 0.0722
+    "commanded_rpm": 0.0049,
+    "actual_rpm": 0.0323,
+    "rpm_deviation": 0.0368,
+    "rpm_ratio": 0.0875,
+    "rpm_loss_pct": 0.0674,
+    "temperature": 0.0835,
+    "temp_rate_of_change": 0.0943,
+    "vibration_rms": 0.1703,
+    "vib_per_100rpm": 0.0961,
+    "thermal_vib_ratio": 0.0731,
+    "acceleration_x": 0.0075,
+    "acceleration_y": 0.0057,
+    "acceleration_z": 0.0077,
+    "accel_lateral_mag": 0.0242,
+    "accel_gravity_err": 0.0297,
+    "pwm_duty": 0.0054,
+    "sensor_health_score": 0.0865,
+    "comm_verified": 0.0872
   }
 }

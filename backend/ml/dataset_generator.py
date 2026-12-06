@@ -8,13 +8,13 @@ from backend.ml.features import FEATURE_NAMES, extract_feature_vector
 
 
 def generate_synthetic_dataset(
-    runs_per_class: int = 18,
-    samples_per_run: int = 15,
+    runs_per_class: int = 40,
+    samples_per_run: int = 20,
     seed: int = 42,
     output_path: Path | None = None,
 ) -> pd.DataFrame:
-    """Generate realistic labelled multi-run synthetic dataset with overlapping
-    fault signatures and run_id grouping to prevent train/test leakage.
+    """Generate realistic labelled multi-run synthetic dataset with physical
+    signatures aligned to the 3-sensor conveyor twin and run_id grouping.
     """
     rng = np.random.default_rng(seed)
     rows: List[Dict[str, Any]] = []
@@ -32,83 +32,92 @@ def generate_synthetic_dataset(
     ]
 
     for label in classes:
-        for _ in range(runs_per_class):
+        for run_idx in range(runs_per_class):
             run_counter += 1
             run_id = f"RUN-{run_counter:04d}"
-            base_cmd_rpm = float(rng.uniform(70.0, 145.0))
-            base_temp = float(rng.uniform(27.0, 39.0))
-            # Introduce realistic run-level severity jitter so classes overlap naturally
-            severity = float(rng.uniform(0.65, 1.35))
+            base_cmd_rpm = float(rng.uniform(60.0, 155.0))
+            base_temp = float(rng.uniform(26.0, 38.0))
+            severity = float(rng.uniform(0.75, 1.30))
+            is_idle_normal = label == "Normal" and (run_idx % 5 == 0)
 
             for step in range(samples_per_run):
                 prog = (step + 1) / samples_per_run
                 sh = {"MPU6050": "HEALTHY", "DS18B20": "HEALTHY", "A3144": "HEALTHY"}
                 comm_verified = 1.0
-                temp_roc = float(rng.normal(0.01, 0.03))
+                temp_roc = float(rng.normal(0.01, 0.025))
                 pwm_override = None
 
                 if label == "Normal":
-                    cmd_rpm = base_cmd_rpm
-                    act_rpm = cmd_rpm * float(rng.uniform(0.95, 1.01)) + float(rng.normal(0, 1.5))
-                    temp = base_temp + 3.0 * prog + float(rng.normal(0, 0.4))
-                    vib = 0.08 + 0.0012 * act_rpm + abs(float(rng.normal(0, 0.05)))
-                    ax = float(rng.normal(0.0, 0.10))
-                    ay = float(rng.normal(0.0, 0.10))
-                    az = 9.81 + float(rng.normal(0.0, 0.08))
+                    if is_idle_normal:
+                        cmd_rpm = 0.0
+                        act_rpm = 0.0
+                        temp = base_temp + float(rng.normal(0, 0.3))
+                        vib = abs(float(rng.normal(0.02, 0.01)))
+                        ax = float(rng.normal(0.0, 0.02))
+                        ay = float(rng.normal(0.0, 0.02))
+                        az = 9.81 + float(rng.normal(0.0, 0.03))
+                    else:
+                        cmd_rpm = base_cmd_rpm
+                        act_rpm = cmd_rpm * float(rng.uniform(0.955, 1.005)) + float(rng.normal(0, 1.2))
+                        temp = base_temp + 3.0 * prog + float(rng.normal(0, 0.4))
+                        vib = 0.06 + 0.0010 * act_rpm + abs(float(rng.normal(0, 0.03)))
+                        ax = float(rng.normal(0.0, 0.07))
+                        ay = float(rng.normal(0.0, 0.07))
+                        az = 9.81 + float(rng.normal(0.0, 0.06))
 
                 elif label == "Mechanical Overload":
                     cmd_rpm = base_cmd_rpm
-                    drop = min(0.55, 0.18 + 0.24 * prog * severity)
-                    act_rpm = max(12.0, cmd_rpm * (1.0 - drop) + float(rng.normal(0, 3.0)))
-                    temp = base_temp + 8.0 * prog * severity + float(rng.normal(0, 0.6))
-                    temp_roc = 0.18 * severity + float(rng.normal(0, 0.04))
-                    vib = 0.48 + 0.45 * prog * severity + abs(float(rng.normal(0, 0.08)))
-                    ax = float(rng.normal(0.0, 0.22))
-                    ay = float(rng.normal(0.0, 0.22))
-                    az = 9.81 + float(rng.normal(0.0, 0.20))
+                    drop = min(0.58, 0.24 + 0.24 * prog * severity)
+                    act_rpm = max(12.0, cmd_rpm * (1.0 - drop) + float(rng.normal(0, 2.5)))
+                    temp = base_temp + 7.5 * prog * severity + float(rng.normal(0, 0.5))
+                    temp_roc = 0.14 * severity + float(rng.normal(0, 0.03))
+                    vib = 0.55 + 0.35 * prog * severity + abs(float(rng.normal(0, 0.06)))
+                    ax = float(rng.normal(0.0, 0.20))
+                    ay = float(rng.normal(0.0, 0.20))
+                    az = 9.81 + float(rng.normal(0.0, 0.18))
 
                 elif label == "Motor Stall":
                     cmd_rpm = base_cmd_rpm
-                    act_rpm = float(rng.uniform(0.0, 4.5))
-                    temp = base_temp + 12.0 * prog * severity + float(rng.normal(0, 0.7))
-                    temp_roc = 0.32 * severity + float(rng.normal(0, 0.05))
-                    vib = 0.45 + 0.65 * severity + abs(float(rng.normal(0, 0.15)))
-                    ax = float(rng.normal(0.0, 0.35))
-                    ay = float(rng.normal(0.0, 0.35))
-                    az = 9.81 + float(rng.normal(0.0, 0.30))
+                    act_rpm = float(rng.uniform(0.0, 4.0))
+                    temp = base_temp + 14.0 * prog * severity + float(rng.normal(0, 0.8))
+                    temp_roc = 0.25 * severity + float(rng.normal(0, 0.05))
+                    vib = 0.42 + 0.55 * severity + abs(float(rng.normal(0, 0.12)))
+                    ax = float(rng.normal(0.0, 0.30))
+                    ay = float(rng.normal(0.0, 0.30))
+                    az = 9.81 + float(rng.normal(0.0, 0.25))
 
                 elif label == "Bearing / Imbalance Vibration":
                     cmd_rpm = base_cmd_rpm
-                    act_rpm = cmd_rpm * float(rng.uniform(0.88, 0.98)) + float(rng.normal(0, 2.0))
+                    act_rpm = cmd_rpm * float(rng.uniform(0.88, 0.98)) + float(rng.normal(0, 1.8))
                     temp = base_temp + 6.0 * prog + float(rng.normal(0, 0.5))
-                    vib = 0.95 + 0.85 * severity * (0.6 + 0.4 * prog) + abs(float(rng.normal(0, 0.12)))
-                    ax = float(rng.normal(0.45 * severity, 0.35))
-                    ay = float(rng.normal(-0.40 * severity, 0.35))
-                    az = 9.81 + float(rng.normal(0.0, 0.35))
+                    vib = 1.05 + 0.75 * severity * (0.65 + 0.35 * prog) + abs(float(rng.normal(0, 0.10)))
+                    ax = float(rng.normal(0.55 * severity, 0.28))
+                    ay = float(rng.normal(-0.50 * severity, 0.28))
+                    az = 9.81 + float(rng.normal(0.0, 0.32))
 
                 elif label == "Motor Overheating":
                     cmd_rpm = base_cmd_rpm
-                    act_rpm = cmd_rpm * float(rng.uniform(0.85, 0.96)) + float(rng.normal(0, 2.0))
-                    temp = 54.0 + 16.0 * prog * severity + float(rng.normal(0, 0.9))
-                    temp_roc = 0.40 * severity + float(rng.normal(0, 0.06))
-                    vib = 0.20 + 0.15 * severity + abs(float(rng.normal(0, 0.06)))
-                    ax = float(rng.normal(0.0, 0.14))
-                    ay = float(rng.normal(0.0, 0.14))
-                    az = 9.81 + float(rng.normal(0.0, 0.12))
+                    act_rpm = cmd_rpm * float(rng.uniform(0.85, 0.96)) + float(rng.normal(0, 1.8))
+                    temp = 58.0 + 15.0 * prog * severity + float(rng.normal(0, 0.8))
+                    temp_roc = 0.42 * severity + float(rng.normal(0, 0.05))
+                    vib = 0.22 + 0.22 * severity + abs(float(rng.normal(0, 0.05)))
+                    ax = float(rng.normal(0.0, 0.12))
+                    ay = float(rng.normal(0.0, 0.12))
+                    az = 9.81 + float(rng.normal(0.0, 0.10))
 
                 elif label == "Mechanical Friction":
                     cmd_rpm = base_cmd_rpm
-                    act_rpm = cmd_rpm * float(rng.uniform(0.76, 0.90)) + float(rng.normal(0, 2.2))
-                    temp = base_temp + 14.0 * prog * severity + float(rng.normal(0, 0.7))
-                    temp_roc = 0.25 * severity + float(rng.normal(0, 0.04))
-                    vib = 0.25 + 0.20 * severity + abs(float(rng.normal(0, 0.07)))
-                    ax = float(rng.normal(0.0, 0.16))
-                    ay = float(rng.normal(0.0, 0.16))
-                    az = 9.81 + float(rng.normal(0.0, 0.15))
+                    act_rpm = cmd_rpm * float(rng.uniform(0.76, 0.89)) + float(rng.normal(0, 1.8))
+                    temp = base_temp + 14.0 + 10.0 * prog * severity + float(rng.normal(0, 0.6))
+                    temp_roc = 0.24 * severity + float(rng.normal(0, 0.03))
+                    vib = 0.22 + 0.14 * severity + abs(float(rng.normal(0, 0.04)))
+                    ax = float(rng.normal(0.0, 0.12))
+                    ay = float(rng.normal(0.0, 0.12))
+                    az = 9.81 + float(rng.normal(0.0, 0.10))
 
                 elif label == "Sensor Fault":
                     cmd_rpm = base_cmd_rpm
-                    subtype = step % 3
+                    subtype = (run_idx + step) % 3
                     act_rpm = cmd_rpm * 0.97 + float(rng.normal(0, 1.5))
                     temp = base_temp + 2.0
                     vib = 0.15 + abs(float(rng.normal(0, 0.04)))
@@ -127,7 +136,7 @@ def generate_synthetic_dataset(
                 else:  # Cyberattack
                     cmd_rpm = base_cmd_rpm
                     comm_verified = 0.0
-                    attack_kind = step % 3
+                    attack_kind = (run_idx + step) % 3
                     if attack_kind == 0:  # FDI spoofed RPM while PWM=0
                         cmd_rpm = 0.0
                         pwm_override = 0

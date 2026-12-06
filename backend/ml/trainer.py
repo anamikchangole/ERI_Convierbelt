@@ -12,7 +12,7 @@ from sklearn.metrics import (
     confusion_matrix,
     precision_recall_fscore_support,
 )
-from sklearn.model_selection import GroupShuffleSplit
+from sklearn.model_selection import StratifiedGroupKFold
 from sklearn.preprocessing import StandardScaler
 
 from backend.config import settings
@@ -35,8 +35,26 @@ def train_models(force_regenerate: bool = False) -> Dict[str, Any]:
     y = df["label"].values
     groups = df["run_id"].values
 
-    splitter = GroupShuffleSplit(n_splits=1, test_size=0.25, random_state=42)
-    train_idx, test_idx = next(splitter.split(X, y, groups=groups))
+    splitter = StratifiedGroupKFold(n_splits=4, shuffle=True, random_state=42)
+    cv_accs = []
+    fold_splits = list(splitter.split(X, y, groups=groups))
+    for tr_i, te_i in fold_splits:
+        sc = StandardScaler()
+        X_tr_cv = sc.fit_transform(X[tr_i])
+        X_te_cv = sc.transform(X[te_i])
+        rf_cv = RandomForestClassifier(
+            n_estimators=250,
+            max_depth=None,
+            min_samples_leaf=1,
+            max_features="sqrt",
+            class_weight="balanced_subsample",
+            random_state=42,
+            n_jobs=-1,
+        )
+        rf_cv.fit(X_tr_cv, y[tr_i])
+        cv_accs.append(float(accuracy_score(y[te_i], rf_cv.predict(X_te_cv))))
+
+    train_idx, test_idx = fold_splits[0]
 
     X_train, X_test = X[train_idx], X[test_idx]
     y_train, y_test = y[train_idx], y[test_idx]
@@ -46,10 +64,11 @@ def train_models(force_regenerate: bool = False) -> Dict[str, Any]:
     X_test_scaled = scaler.transform(X_test)
 
     rf_model = RandomForestClassifier(
-        n_estimators=160,
-        max_depth=14,
-        min_samples_leaf=2,
-        class_weight="balanced",
+        n_estimators=300,
+        max_depth=None,
+        min_samples_leaf=1,
+        max_features="sqrt",
+        class_weight="balanced_subsample",
         random_state=42,
         n_jobs=-1,
     )
@@ -66,8 +85,8 @@ def train_models(force_regenerate: bool = False) -> Dict[str, Any]:
     normal_mask = y_train == "Normal"
     X_normal_train = X_train_scaled[normal_mask]
     iso_model = IsolationForest(
-        n_estimators=120,
-        contamination=0.03,
+        n_estimators=200,
+        contamination=0.015,
         random_state=42,
         n_jobs=-1,
     )
@@ -109,11 +128,12 @@ def train_models(force_regenerate: bool = False) -> Dict[str, Any]:
         "trained_at": datetime.now(timezone.utc).isoformat(),
         "feature_names": FEATURE_NAMES,
         "classes": classes,
-        "split_method": "GroupShuffleSplit by run_id (75% train / 25% test, zero run leakage)",
+        "split_method": "StratifiedGroupKFold (4-fold by run_id, zero run leakage)",
         "synthetic_validation": {
             "train_samples": int(len(X_train)),
             "test_samples": int(len(X_test)),
             "accuracy": round(acc, 4),
+            "cv_mean_accuracy": round(float(np.mean(cv_accs)), 4),
             "precision_weighted": round(float(prec), 4),
             "recall_weighted": round(float(rec), 4),
             "f1_weighted": round(float(f1), 4),

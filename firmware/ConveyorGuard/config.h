@@ -97,7 +97,7 @@
 
 // --- MPU6500 Expected Register Config & Stationary Calibration ---
 #define MPU_EXPECTED_ACCEL_CONFIG       0x08    // AFS_SEL=1 -> +-4g (8192 LSB/g)
-#define MPU_CAL_SAMPLES                 25      // 500 ms stationary baseline @ 50 Hz
+#define MPU_CAL_SAMPLES                 10      // Fast stationary gravity baseline calibration
 #define MPU_CAL_MAX_SAMPLE_STEP         0.85f   // Max allowed sample step (m/s^2) while calibrating
 #define MPU_CAL_MIN_GRAVITY_MS2         7.50f
 #define MPU_CAL_MAX_GRAVITY_MS2         12.20f

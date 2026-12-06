@@ -213,6 +213,7 @@ private:
   bool _tempConversionPending = false;
   uint8_t _mpuErrorCount = 0;
   uint8_t _mpuCfgCheckTicks = 0;
+  uint8_t _mpuScaleGlitchCount = 0;
   uint8_t _ds1ErrorCount = 0;
   uint8_t _ds2ErrorCount = 0;
 
@@ -331,6 +332,9 @@ private:
     uint8_t pwrRead = 0xFF;
     uint8_t cfgRead = 0xFF;
     for (int attempt = 0; attempt < 2 && !cfgOk; attempt++) {
+      // Full chip reset ensures clone MPU6500 internal ADC range latches cleanly to +-4g
+      writeRegister(I2C_ADDR_MPU6500, 0x6B, 0x80);
+      delay(25);
       // Wake device & select PLL X-gyro clock (PWR_MGMT_1 = 0x01)
       if (!writeRegister(I2C_ADDR_MPU6500, 0x6B, 0x01)) {
         continue;
@@ -371,6 +375,7 @@ private:
     _data.mpu6500Status = SENSOR_HEALTHY;
     _mpuErrorCount = 0;
     _mpuCfgCheckTicks = 0;
+    _mpuScaleGlitchCount = 0;
     _gravityInitialized = false;
     _calCount = 0;
     _calUnstableCount = 0;
@@ -614,14 +619,24 @@ private:
 
     float accelMag = sqrtf(ax * ax + ay * ay + az * az);
 
-    // If a sudden gravity magnitude shift occurs (e.g. 9.26 -> 18.58 m/s^2),
-    // immediately read back 0x6B & 0x1C before trusting the frame.
-    if (_gravityInitialized && fabsf(accelMag - _data.gravityBaselineMag) > 3.5f) {
+    // If a sudden gravity/scale shift occurs (e.g. 9.3 -> 18.6 m/s^2),
+    // immediately verify 0x6B & 0x1C even during calibration, and force chip reset if scale stuck at 2x.
+    bool idleScaleImplausible = (!motorRunning && (accelMag > 13.5f || accelMag < 6.0f));
+    if ((_gravityInitialized && fabsf(accelMag - _data.gravityBaselineMag) > 3.5f) || idleScaleImplausible) {
       bool resetOrMismatch = false;
       if (!verifyMpuRegisters(resetOrMismatch) && resetOrMismatch) {
         handleUnexpectedMpuReset(_data.mpuConfigMismatch);
         return;
       }
+      if (!motorRunning && accelMag > 13.5f) {
+        _mpuScaleGlitchCount++;
+        if (_mpuScaleGlitchCount >= 3) {
+          handleUnexpectedMpuReset(true);
+        }
+        return;
+      }
+    } else {
+      _mpuScaleGlitchCount = 0;
     }
 
     _mpuErrorCount = 0;

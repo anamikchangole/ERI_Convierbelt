@@ -8,7 +8,11 @@ export function useLiveStream(maxBuffer = 180) {
   const [wsConnected, setWsConnected] = useState(false);
   const [simStatus, setSimStatus] = useState<any>(null);
   const [mlMetadata, setMlMetadata] = useState<any>(null);
+  const [counts, setCounts] = useState<any>({});
   const wsRef = useRef<WebSocket | null>(null);
+  const wsConnectedRef = useRef(false);
+  const historyHydratedRef = useRef(false);
+  const refreshInFlightRef = useRef(false);
   const maxBufRef = useRef(maxBuffer);
   maxBufRef.current = maxBuffer;
 
@@ -73,31 +77,50 @@ export function useLiveStream(maxBuffer = 180) {
   };
 
   const refreshState = async () => {
+    if (refreshInFlightRef.current) return;
+    refreshInFlightRef.current = true;
     try {
       const res = await api.getState();
       if (res.live && res.live.telemetry) {
         const tsChanged = res.live.timestamp !== lastSyncedTsRef.current;
         setLiveState(res.live);
-        if (tsChanged) {
+        if (!historyHydratedRef.current) {
           lastSyncedTsRef.current = res.live.timestamp;
+          historyHydratedRef.current = true;
           await hydrateHistoryFromDb();
+        } else if (tsChanged && !wsConnectedRef.current) {
+          appendPoint(res.live as LiveState);
         }
       } else {
         lastSyncedTsRef.current = null;
+        historyHydratedRef.current = false;
         setLiveState(null);
         setHistory([]);
       }
       if (res.simulation) setSimStatus(res.simulation);
       if (res.ml_metadata) setMlMetadata(res.ml_metadata);
+      if (res.counts) setCounts(res.counts);
     } catch {
       // backend might be booting
+    } finally {
+      refreshInFlightRef.current = false;
     }
   };
 
   useEffect(() => {
     refreshState();
     let timer: number | undefined;
+    let pollTimer: number | undefined;
     let unmounted = false;
+
+    const schedulePoll = () => {
+      if (unmounted) return;
+      const delayMs = wsConnectedRef.current ? 15000 : 4000;
+      pollTimer = window.setTimeout(async () => {
+        await refreshState();
+        schedulePoll();
+      }, delayMs);
+    };
 
     const connectWs = () => {
       const wsUrl = getLiveWsUrl();
@@ -105,6 +128,7 @@ export function useLiveStream(maxBuffer = 180) {
       wsRef.current = ws;
 
       ws.onopen = () => {
+        wsConnectedRef.current = true;
         if (!unmounted) setWsConnected(true);
       };
 
@@ -113,6 +137,7 @@ export function useLiveStream(maxBuffer = 180) {
           const data: any = JSON.parse(ev.data);
           if (data?.type === 'reset') {
             lastSyncedTsRef.current = null;
+            historyHydratedRef.current = false;
             setLiveState(null);
             setHistory([]);
             refreshState();
@@ -126,6 +151,7 @@ export function useLiveStream(maxBuffer = 180) {
       };
 
       ws.onclose = () => {
+        wsConnectedRef.current = false;
         if (!unmounted) {
           setWsConnected(false);
           timer = window.setTimeout(connectWs, 2500);
@@ -138,12 +164,12 @@ export function useLiveStream(maxBuffer = 180) {
     };
 
     connectWs();
-    const simPoll = window.setInterval(refreshState, 4000);
+    schedulePoll();
 
     return () => {
       unmounted = true;
       if (timer) clearTimeout(timer);
-      clearInterval(simPoll);
+      if (pollTimer) clearTimeout(pollTimer);
       wsRef.current?.close();
     };
   }, []);
@@ -154,6 +180,7 @@ export function useLiveStream(maxBuffer = 180) {
     wsConnected,
     simStatus,
     mlMetadata,
+    counts,
     refreshState,
     setLiveState,
   };

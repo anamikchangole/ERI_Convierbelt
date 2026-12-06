@@ -42,27 +42,11 @@ function playFaultChime() {
 export function App() {
   const { prefs } = usePreferences();
   const [activeTab, setActiveTab] = useState<NavTab>('overview');
-  const [counts, setCounts] = useState<any>({});
   const [toast, setToast] = useState<{ title: string; detail: string } | null>(null);
-  const { liveState, history, wsConnected, simStatus, mlMetadata, refreshState } = useLiveStream(
+  const { liveState, history, wsConnected, simStatus, mlMetadata, counts, refreshState } = useLiveStream(
     prefs.chartBufferSize
   );
   const prevFaultIdRef = useRef<string | null>(null);
-
-  const loadCounts = async () => {
-    try {
-      const res = await api.getState();
-      setCounts(res.counts || {});
-    } catch {
-      // ignore
-    }
-  };
-
-  useEffect(() => {
-    loadCounts();
-    const id = window.setInterval(loadCounts, 5000);
-    return () => clearInterval(id);
-  }, []);
 
   // Trigger optional audible alarm & toast notification on new active incident
   useEffect(() => {

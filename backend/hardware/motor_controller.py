@@ -112,6 +112,12 @@ class MotorController:
                     "status": "REJECTED",
                     "detail": "Fault is latched. Authorized RESET_FAULT required before starting motor.",
                 }
+            if cmd == "START_MOTOR" and not self.last_known_armed:
+                return {
+                    "accepted": False,
+                    "status": "REJECTED",
+                    "detail": "Hardware is not armed. Explicit ARM_HARDWARE required before START_MOTOR.",
+                }
             target_rpm = float(params.get("target_rpm", 0))
             if target_rpm < min_safe_rpm or target_rpm > max_safe_rpm:
                 return {

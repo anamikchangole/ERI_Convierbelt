@@ -88,8 +88,16 @@ def test_serial_discovery_and_motor_safety_interlocks():
     assert not res_latched["accepted"]
     assert "RESET_FAULT" in res_latched["detail"]
 
+    # Explicit arming required before START_MOTOR
+    mc.update_observed_state(fault_latched=False, actual_rpm=0.0, motor_status="STOPPED", hardware_armed=False)
+    res_disarmed = mc.validate_and_execute("START_MOTOR", {"target_rpm": 100})
+    assert not res_disarmed["accepted"]
+    assert "armed" in res_disarmed["detail"].lower()
+
+    arm_res = mc.validate_and_execute("ARM_HARDWARE", {"armed": True})
+    assert arm_res["accepted"]
+
     # Out-of-range RPM rejected
-    mc.update_observed_state(fault_latched=False, actual_rpm=0.0, motor_status="STOPPED")
     res_range = mc.validate_and_execute("START_MOTOR", {"target_rpm": 350})
     assert not res_range["accepted"]
 
@@ -722,8 +730,8 @@ def test_recovery_rejected_on_disconnected_stale_hb_and_backend_restart_sync():
 
 
 def test_serial_hmac_vectors_expiry_boot_epoch_and_replay_across_restarts():
-    # 1. Fixed known HMAC-SHA256 vector matching firmware/ConveyorGuard/comms_protocol.h exact layout
-    expected_vec = "feb81d608edab0229652cb183270d6f3950320032472d6657fe313a34c3445ab"
+    # 1. Fixed known full-payload HMAC-SHA256 vector matching firmware/ConveyorGuard/comms_protocol.h exact layout
+    expected_vec = "b1d995865816d0b364d4abd84ea6e53f2c85972dc1d03fdebf56db7bac6e63c0"
     actual_vec = SerialManager.compute_serial_hmac(
         cmd_id="CMD-VEC001",
         cmd="START_MOTOR",
@@ -732,16 +740,37 @@ def test_serial_hmac_vectors_expiry_boot_epoch_and_replay_across_restarts():
         ttl_ms=10000,
         boot_epoch=2,
         esp_deadline_ms=25000,
+        params={"target_rpm": 100.0, "armed": True},
         secret="vector-test-hmac-secret",
     )
     assert actual_vec == expected_vec
 
-    # 2. SerialManager serialization binds boot_epoch + esp_deadline_ms + HMAC cleanly
+    # Tampering any parameter must invalidate HMAC
+    tampered_vec = SerialManager.compute_serial_hmac(
+        cmd_id="CMD-VEC001",
+        cmd="START_MOTOR",
+        seq=7,
+        device_id="CONVEYOR-01",
+        ttl_ms=10000,
+        boot_epoch=2,
+        esp_deadline_ms=25000,
+        params={"target_rpm": 180.0, "armed": True},
+        secret="vector-test-hmac-secret",
+    )
+    assert tampered_vec != expected_vec
+
+    # 2. SerialManager requires boot_epoch + uptime sync and signs full parameter payload
     sm = SerialManager()
     written_lines = []
     mock_ser = MagicMock(is_open=True)
     mock_ser.write.side_effect = lambda raw: written_lines.append(raw.decode("utf-8"))
     sm._serial = mock_ser
+
+    # Before boot_epoch/uptime telemetry arrives, send_command refuses cleanly instead of omitting epoch/deadline
+    unsynced = sm.send_command("START_MOTOR", params={"target_rpm": 100.0}, wait_for_ack=False)
+    assert unsynced["status"] == "SYNCING"
+    assert len(written_lines) == 0
+
     sm._esp32_boot_epoch = 4
     sm._last_esp_uptime_ms = 12000
     sm._last_esp_uptime_sync_ts = time.monotonic()
@@ -759,6 +788,7 @@ def test_serial_hmac_vectors_expiry_boot_epoch_and_replay_across_restarts():
         ttl_ms=wire_pkt["ttl_ms"],
         boot_epoch=wire_pkt["boot_epoch"],
         esp_deadline_ms=wire_pkt["esp_deadline_ms"],
+        params={"armed": True},
     )
 
     # 3. Command expiry & duplicate cmd_id & restart replay protection in CyberSecurityMonitor
@@ -964,5 +994,68 @@ def test_recovery_rejected_on_disconnected_genuine_sensor_fault_and_rejected_res
             rec_gen = client.post("/api/simulation/stop", json={"mode": "HARDWARE_DEMO"}).json()
             assert rec_gen["recovered"] is False
             assert not any(c["cmd"] == "RESET_FAULT" for c in sent)
+    finally:
+        _teardown_mock_esp32()
+
+
+def test_motor_startup_diagnostics_pwm_calibration_and_individual_overtemp():
+    _setup_mock_esp32(connected=True)
+    try:
+        # 1. Individual DS18B20 probe overheat must trigger protection even if 2nd probe keeps avg below limit
+        mech = MechanicalDiagnostics()
+        limits = {"max_safe_temp_c": 65.0, "max_safe_vibration_rms": 1.8}
+        diag_ind = mech.evaluate(
+            _hw_packet(temperature_1=68.5, temperature_2=28.0, temperature=48.25, vibration_rms=0.12),
+            limits,
+        )
+        assert diag_ind.fault_detected is True
+        assert diag_ind.requires_shutdown is True
+
+        with TestClient(app) as client:
+            client.post("/api/system/reset-all")
+            # 2. Motor startup diagnostics fields exposed in live state & telemetry ingest
+            diag_state = client.post("/api/telemetry/ingest", json=_hw_packet(
+                commanded_rpm=100.0,
+                actual_rpm=98.0,
+                pwm_duty=62,
+                calculated_pwm_duty=62,
+                applied_pwm_duty=62,
+                pwm_initialized=True,
+                r_en_state=True,
+                l_en_state=True,
+                motor_start_requested=True,
+                motor_start_accepted=True,
+                motor_shutdown_reason="NONE",
+                last_ack_cmd_id="CMD-START-1",
+                last_ack_status="OK",
+                last_ack_detail="MOTOR_STARTED",
+                hall_pulse_count=12,
+                hall_operation_established=True,
+            )).json()
+            msd = diag_state["motor_startup_diagnostics"]
+            assert msd["pwm_initialized"] is True
+            assert msd["calculated_pwm_duty"] == 62
+            assert msd["applied_pwm_duty"] == 62
+            assert msd["r_en_state"] is True
+            assert msd["l_en_state"] is True
+            assert msd["motor_start_requested"] is True
+            assert msd["motor_start_accepted"] is True
+            assert msd["hall_pulse_count"] == 12
+            assert msd["last_ack_detail"] == "MOTOR_STARTED"
+
+            # 3. Invalid PWM calibration bounds rejected (HTTP 422), valid calibration accepted & synced
+            cal = client.get("/api/calibration").json()
+            assert client.put("/api/calibration", json={**cal, "min_start_duty_pct": 10}).status_code == 422
+            assert client.put("/api/calibration", json={**cal, "min_running_duty_pct": 70, "max_running_duty_pct": 50}).status_code == 422
+            ok_cal = client.put("/api/calibration", json={
+                **cal,
+                "min_start_duty_pct": 65,
+                "kickstart_duration_ms": 300,
+                "min_running_duty_pct": 45,
+                "max_running_duty_pct": 90,
+            })
+            assert ok_cal.status_code == 200
+            # Restore defaults cleanly
+            client.put("/api/calibration", json=cal)
     finally:
         _teardown_mock_esp32()

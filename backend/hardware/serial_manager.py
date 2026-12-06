@@ -54,6 +54,7 @@ class SerialManager:
         self._esp32_boot_epoch: int = 0
         self._last_esp_uptime_ms: int = 0
         self._last_esp_uptime_sync_ts: float = 0.0
+        self._sync_event = threading.Event()
         self._last_rx_time: float = 0.0
         self._last_boot_time: Optional[float] = None
         self._last_ack: Optional[Dict[str, Any]] = None
@@ -158,6 +159,9 @@ class SerialManager:
             self._port = target_port
             self._last_error = None
             self._last_rx_time = time.time()
+            self._esp32_boot_epoch = 0
+            self._last_esp_uptime_ms = 0
+            self._sync_event.clear()
             self._running = True
 
             self._reader_thread = threading.Thread(
@@ -169,6 +173,11 @@ class SerialManager:
                 target=self._heartbeat_loop, name="esp32-heartbeat", daemon=True
             )
             self._heartbeat_thread.start()
+
+            # Wait briefly for ESP32 boot/telemetry frame so boot_epoch & uptime clock sync cleanly
+            self._sync_event.wait(timeout=1.5)
+            if self._esp32_boot_epoch > 0:
+                self.send_command("HEARTBEAT", wait_for_ack=False)
 
             return {"connected": True, "port": self._port, "baud_rate": self._baud}
         except Exception as exc:
@@ -193,7 +202,27 @@ class SerialManager:
         self._port = None
 
     @staticmethod
+    def _canonical_param_str(val: Any) -> str:
+        if isinstance(val, bool):
+            return "true" if val else "false"
+        if isinstance(val, (int, float)):
+            return str(val)
+        return str(val)
+
+    @classmethod
+    def build_canonical_params(cls, params: Optional[Dict[str, Any]] = None) -> str:
+        if not params:
+            return ""
+        parts = []
+        for k in sorted(params.keys()):
+            v = params[k]
+            if v is not None:
+                parts.append(f"{k}={cls._canonical_param_str(v)}")
+        return "&".join(parts)
+
+    @classmethod
     def compute_serial_hmac(
+        cls,
         cmd_id: str,
         cmd: str,
         seq: int,
@@ -201,11 +230,13 @@ class SerialManager:
         ttl_ms: int,
         boot_epoch: int,
         esp_deadline_ms: int,
+        params: Optional[Dict[str, Any]] = None,
         secret: Optional[str] = None,
     ) -> str:
-        """Compute HMAC-SHA256 hex digest matching ESP32 mbedtls comms_protocol.h."""
+        """Compute HMAC-SHA256 hex digest over header + entire parameter payload matching ESP32 comms_protocol.h."""
+        params_canonical = cls.build_canonical_params(params)
         hmac_msg = (
-            f"{cmd_id}:{cmd}:{seq}:{device_id}:{ttl_ms}:{boot_epoch}:{esp_deadline_ms}"
+            f"{cmd_id}:{cmd}:{seq}:{device_id}:{ttl_ms}:{boot_epoch}:{esp_deadline_ms}:{params_canonical}"
         ).encode("utf-8")
         key = (secret if secret is not None else settings.command_hmac_secret).encode("utf-8")
         return hmac.new(key, hmac_msg, hashlib.sha256).hexdigest()
@@ -227,17 +258,26 @@ class SerialManager:
                 "latency_ms": 0.0,
             }
 
+        if self._esp32_boot_epoch <= 0 or self._last_esp_uptime_ms <= 0:
+            self._sync_event.wait(timeout=0.5)
+            if self._esp32_boot_epoch <= 0 or self._last_esp_uptime_ms <= 0:
+                return {
+                    "cmd_id": None,
+                    "seq": self._cmd_seq,
+                    "status": "SYNCING",
+                    "detail": "Waiting for initial ESP32 telemetry sync (boot_epoch & uptime_ms) before dispatching signed command",
+                    "latency_ms": 0.0,
+                }
+
         self._cmd_seq += 1
         cmd_id = f"CMD-{uuid.uuid4().hex[:10].upper()}"
         ttl_ms = 10000
         device_id = settings.device_id
         boot_epoch = self._esp32_boot_epoch
-        esp_deadline_ms = 0
-        if self._last_esp_uptime_ms > 0 and self._last_esp_uptime_sync_ts > 0:
-            est_esp_ms = self._last_esp_uptime_ms + int(
-                (time.monotonic() - self._last_esp_uptime_sync_ts) * 1000.0
-            )
-            esp_deadline_ms = est_esp_ms + ttl_ms
+        est_esp_ms = self._last_esp_uptime_ms + int(
+            max(0.0, time.monotonic() - self._last_esp_uptime_sync_ts) * 1000.0
+        )
+        esp_deadline_ms = max(1, est_esp_ms + ttl_ms)
 
         hmac_sig = self.compute_serial_hmac(
             cmd_id=cmd_id,
@@ -247,6 +287,7 @@ class SerialManager:
             ttl_ms=ttl_ms,
             boot_epoch=boot_epoch,
             esp_deadline_ms=esp_deadline_ms,
+            params=params,
         )
 
         effective_token = settings.operator_session_token if auth_token is None else auth_token
@@ -361,6 +402,8 @@ class SerialManager:
                     if "uptime_ms" in packet and packet.get("uptime_ms") is not None:
                         self._last_esp_uptime_ms = int(packet.get("uptime_ms") or 0)
                         self._last_esp_uptime_sync_ts = time.monotonic()
+                    if self._esp32_boot_epoch > 0 and self._last_esp_uptime_ms > 0:
+                        self._sync_event.set()
                     packet["_received_at"] = self._last_rx_time
                     if self.on_telemetry:
                         self.on_telemetry(packet)

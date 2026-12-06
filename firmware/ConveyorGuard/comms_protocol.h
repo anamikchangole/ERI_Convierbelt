@@ -72,7 +72,14 @@ public:
     Serial.print(d.mpuWhoAmI, HEX);
     Serial.print("\"");
 
-    Serial.print(",\"pwm_duty\":"); Serial.print(motor.getPwmDutyPct());
+    Serial.print(",\"pwm_duty\":"); Serial.print(motor.getAppliedPwmDutyPct());
+    Serial.print(",\"calculated_pwm_duty\":"); Serial.print(motor.getPwmDutyPct());
+    Serial.print(",\"applied_pwm_duty\":"); Serial.print(motor.getAppliedPwmDutyPct());
+    Serial.print(",\"pwm_initialized\":"); Serial.print(motor.isPwmInitialized() ? "true" : "false");
+    Serial.print(",\"r_en_state\":"); Serial.print(motor.getREnState() ? "true" : "false");
+    Serial.print(",\"l_en_state\":"); Serial.print(motor.getLEnState() ? "true" : "false");
+    Serial.print(",\"motor_start_requested\":"); Serial.print(motor.isMotorStartRequested() ? "true" : "false");
+    Serial.print(",\"motor_start_accepted\":"); Serial.print(motor.isMotorStartAccepted() ? "true" : "false");
     Serial.print(",\"hall_pulse_count\":"); Serial.print(d.pulseCount);
     Serial.print(",\"hall_operation_established\":"); Serial.print(d.hallOperationEstablished ? "true" : "false");
     Serial.print(",\"motor_status\":\""); Serial.print(motorStateStr(sysState, motor.getCommandedRpm())); Serial.print("\"");
@@ -98,10 +105,15 @@ public:
     Serial.print(",\"fault_latched\":"); Serial.print(motor.isFaultLatched() ? "true" : "false");
     Serial.print(",\"genuine_fault_active\":"); Serial.print(motor.isGenuineFaultActive() ? "true" : "false");
     Serial.print(",\"fault_reason\":\""); Serial.print(motor.getFaultReason()); Serial.print("\"");
+    Serial.print(",\"motor_shutdown_reason\":\""); Serial.print(motor.getMotorShutdownReason()); Serial.print("\"");
     Serial.print(",\"heartbeat_age_ms\":"); Serial.print(motor.getHeartbeatAgeMs());
     Serial.print(",\"boot_epoch\":"); Serial.print(_bootEpoch);
     Serial.print(",\"last_cmd_seq\":"); Serial.print(_lastCmdSeq);
     Serial.print(",\"demo_speed_reduction_factor\":"); Serial.print(motor.getThresholds().demoSpeedReductionFactor, 2);
+    Serial.print(",\"min_start_duty_pct\":"); Serial.print(motor.getThresholds().minStartDutyPct);
+    Serial.print(",\"min_running_duty_pct\":"); Serial.print(motor.getThresholds().minRunningDutyPct);
+    Serial.print(",\"max_running_duty_pct\":"); Serial.print(motor.getThresholds().maxRunningDutyPct);
+    Serial.print(",\"kickstart_duration_ms\":"); Serial.print(motor.getThresholds().kickstartDurationMs);
     Serial.print(",\"buzzer_active_high\":"); Serial.print(motor.getThresholds().buzzerActiveHigh ? "true" : "false");
 
     Serial.print(",\"active_scenario\":\""); Serial.print(motor.getActiveScenario()); Serial.print("\"");
@@ -113,6 +125,7 @@ public:
 
     Serial.print(",\"last_ack_cmd_id\":\""); Serial.print(_lastAckCmdId); Serial.print("\"");
     Serial.print(",\"last_ack_status\":\""); Serial.print(_lastAckStatus); Serial.print("\"");
+    Serial.print(",\"last_ack_detail\":\""); Serial.print(_lastAckDetail); Serial.print("\"");
     Serial.println("}");
   }
 
@@ -148,6 +161,7 @@ private:
   int _seenCmdWriteIdx = 0;
   String _lastAckCmdId = "";
   String _lastAckStatus = "NONE";
+  String _lastAckDetail = "NONE";
 
   void printFloatOrNull(float val, int decimals) const {
     if (isnan(val) || isinf(val)) {
@@ -319,6 +333,37 @@ private:
     return fallback;
   }
 
+  static bool isHeaderOrAuthKey(const String& k) {
+    return (k == "cmd_id" || k == "cmd" || k == "seq" || k == "device_id" ||
+            k == "ttl_ms" || k == "boot_epoch" || k == "esp_deadline_ms" ||
+            k == "auth_token" || k == "hmac_signature");
+  }
+
+  static String buildCanonicalParams(const ParsedJsonKv* kvs, int count) {
+    ParsedJsonKv params[MAX_KV];
+    int pCount = 0;
+    for (int i = 0; i < count; i++) {
+      if (!kvs[i].isNull && !isHeaderOrAuthKey(kvs[i].key)) {
+        params[pCount++] = kvs[i];
+      }
+    }
+    for (int i = 0; i < pCount - 1; i++) {
+      for (int j = i + 1; j < pCount; j++) {
+        if (params[j].key < params[i].key) {
+          ParsedJsonKv tmp = params[i];
+          params[i] = params[j];
+          params[j] = tmp;
+        }
+      }
+    }
+    String out = "";
+    for (int i = 0; i < pCount; i++) {
+      if (i > 0) out += "&";
+      out += params[i].key + "=" + params[i].val;
+    }
+    return out;
+  }
+
   bool verifyHmacSignature(
     const String& cmdId,
     const String& cmd,
@@ -327,11 +372,15 @@ private:
     long expiresInMs,
     long bootEpoch,
     long espDeadlineMs,
+    const ParsedJsonKv* kvs,
+    int kvCount,
     const String& providedSigHex
   ) const {
     if (_hmacSecret.length() == 0 || providedSigHex.length() != 64) return false;
+    String paramsCanonical = buildCanonicalParams(kvs, kvCount);
     String msg = cmdId + ":" + cmd + ":" + String(seq) + ":" + deviceId + ":" +
-                 String(expiresInMs) + ":" + String(bootEpoch) + ":" + String(espDeadlineMs);
+                 String(expiresInMs) + ":" + String(bootEpoch) + ":" + String(espDeadlineMs) +
+                 ":" + paramsCanonical;
 
     uint8_t digest[32];
     mbedtls_md_context_t ctx;
@@ -367,6 +416,7 @@ private:
   ) {
     _lastAckCmdId = cmdId;
     _lastAckStatus = status;
+    _lastAckDetail = detail;
 
     Serial.print("{\"type\":\"ack\"");
     Serial.print(",\"device_id\":\""); Serial.print(DEVICE_ID); Serial.print("\"");
@@ -377,6 +427,11 @@ private:
     Serial.print(",\"scenario_state\":\""); Serial.print(motor.getDemoStateStr()); Serial.print("\"");
     Serial.print(",\"boot_epoch\":"); Serial.print(_bootEpoch);
     Serial.print(",\"last_cmd_seq\":"); Serial.print(_lastCmdSeq);
+    Serial.print(",\"pwm_initialized\":"); Serial.print(motor.isPwmInitialized() ? "true" : "false");
+    Serial.print(",\"calculated_pwm_duty\":"); Serial.print(motor.getPwmDutyPct());
+    Serial.print(",\"applied_pwm_duty\":"); Serial.print(motor.getAppliedPwmDutyPct());
+    Serial.print(",\"r_en_state\":"); Serial.print(motor.getREnState() ? "true" : "false");
+    Serial.print(",\"l_en_state\":"); Serial.print(motor.getLEnState() ? "true" : "false");
     Serial.print(",\"fault_latched\":"); Serial.print(motor.isFaultLatched() ? "true" : "false");
     Serial.print(",\"uptime_ms\":"); Serial.print(millis());
     Serial.println("}");
@@ -424,18 +479,28 @@ private:
       return;
     }
 
-    if (espDeadlineMs > 0 && (long)millis() > espDeadlineMs) {
+    if (!hasKey(kvs, kvCount, "boot_epoch") || cmdBootEpoch <= 0) {
+      sendAck(cmdId, "REJECTED", "MISSING_OR_INVALID_BOOT_EPOCH", motor);
+      return;
+    }
+
+    if (!hasKey(kvs, kvCount, "esp_deadline_ms") || espDeadlineMs <= 0) {
+      sendAck(cmdId, "REJECTED", "MISSING_OR_INVALID_DEADLINE", motor);
+      return;
+    }
+
+    if ((long)millis() > espDeadlineMs) {
       sendAck(cmdId, "REJECTED", "COMMAND_EXPIRED_DEADLINE", motor);
       return;
     }
 
     if (hmacSig.length() != 64 ||
-        !verifyHmacSignature(cmdId, cmd, seq, deviceId, ttlMs, cmdBootEpoch, espDeadlineMs, hmacSig)) {
+        !verifyHmacSignature(cmdId, cmd, seq, deviceId, ttlMs, cmdBootEpoch, espDeadlineMs, kvs, kvCount, hmacSig)) {
       sendAck(cmdId, "REJECTED", hmacSig.length() == 0 ? "MISSING_HMAC_SIGNATURE" : "HMAC_SIGNATURE_MISMATCH", motor);
       return;
     }
 
-    if (cmdBootEpoch > 0 && (uint32_t)cmdBootEpoch != _bootEpoch) {
+    if ((uint32_t)cmdBootEpoch != _bootEpoch) {
       sendAck(cmdId, "REJECTED", "STALE_BOOT_EPOCH_REPLAY", motor);
       return;
     }
@@ -544,25 +609,71 @@ private:
     }
 
     if (cmd == "SET_CALIBRATION") {
-      float ppr = getFloat(kvs, kvCount, "pulses_per_rev", -1.0f);
-      if (ppr >= 1.0f) {
-        sensors.setPulsesPerRev((uint8_t)ppr);
-      }
       ProtectionThresholds t = motor.getThresholds();
+      float ppr = getFloat(kvs, kvCount, "pulses_per_rev", -1.0f);
       float limitTemp = getFloat(kvs, kvCount, "limit_temp_c", -1.0f);
       float limitVib = getFloat(kvs, kvCount, "limit_vib_rms", -1.0f);
       float limitMaxRpm = getFloat(kvs, kvCount, "limit_max_rpm", -1.0f);
       float limitMinRpm = getFloat(kvs, kvCount, "limit_min_rpm", -1.0f);
-      if (limitTemp > 25.0f) t.maxTempC = limitTemp;
-      if (limitVib > 0.2f) t.maxVibrationRms = limitVib;
-      if (limitMaxRpm > 20.0f) t.maxRpm = limitMaxRpm;
-      if (limitMinRpm >= 5.0f && limitMinRpm < t.maxRpm) t.minRpm = limitMinRpm;
+      float speedRed = getFloat(kvs, kvCount, "demo_speed_reduction_factor", -1.0f);
+      long minStartDuty = getLong(kvs, kvCount, "min_start_duty_pct", -1L);
+      long kickstartMs = getLong(kvs, kvCount, "kickstart_duration_ms", -1L);
+      long minRunDuty = getLong(kvs, kvCount, "min_running_duty_pct", -1L);
+      long maxRunDuty = getLong(kvs, kvCount, "max_running_duty_pct", -1L);
+
+      // Strict calibration bounds validation against safe hardware limits
+      if (hasKey(kvs, kvCount, "pulses_per_rev") && (ppr < 1.0f || ppr > 64.0f)) {
+        sendAck(cmdId, "REJECTED", "INVALID_CALIBRATION_BOUNDS: pulses_per_rev [1, 64]", motor);
+        return;
+      }
+      if (hasKey(kvs, kvCount, "limit_max_rpm") && (limitMaxRpm < 20.0f || limitMaxRpm > 250.0f)) {
+        sendAck(cmdId, "REJECTED", "INVALID_CALIBRATION_BOUNDS: limit_max_rpm [20, 250]", motor);
+        return;
+      }
+      float nextMaxRpm = hasKey(kvs, kvCount, "limit_max_rpm") ? limitMaxRpm : t.maxRpm;
+      if (hasKey(kvs, kvCount, "limit_min_rpm") && (limitMinRpm < 5.0f || limitMinRpm >= nextMaxRpm)) {
+        sendAck(cmdId, "REJECTED", "INVALID_CALIBRATION_BOUNDS: limit_min_rpm [5, maxRpm)", motor);
+        return;
+      }
+      if (hasKey(kvs, kvCount, "limit_temp_c") && (limitTemp < 30.0f || limitTemp > 95.0f)) {
+        sendAck(cmdId, "REJECTED", "INVALID_CALIBRATION_BOUNDS: limit_temp_c [30, 95]", motor);
+        return;
+      }
+      if (hasKey(kvs, kvCount, "limit_vib_rms") && (limitVib < 0.3f || limitVib > 10.0f)) {
+        sendAck(cmdId, "REJECTED", "INVALID_CALIBRATION_BOUNDS: limit_vib_rms [0.3, 10.0]", motor);
+        return;
+      }
+      if (hasKey(kvs, kvCount, "demo_speed_reduction_factor") && (speedRed < 0.30f || speedRed > 0.90f)) {
+        sendAck(cmdId, "REJECTED", "INVALID_CALIBRATION_BOUNDS: demo_speed_reduction_factor [0.30, 0.90]", motor);
+        return;
+      }
+      if (hasKey(kvs, kvCount, "min_start_duty_pct") && (minStartDuty < 25 || minStartDuty > 95)) {
+        sendAck(cmdId, "REJECTED", "INVALID_CALIBRATION_BOUNDS: min_start_duty_pct [25, 95]", motor);
+        return;
+      }
+      if (hasKey(kvs, kvCount, "kickstart_duration_ms") && (kickstartMs < 0 || kickstartMs > 600)) {
+        sendAck(cmdId, "REJECTED", "INVALID_CALIBRATION_BOUNDS: kickstart_duration_ms [0, 600]", motor);
+        return;
+      }
+      int nextMinDuty = hasKey(kvs, kvCount, "min_running_duty_pct") ? (int)minRunDuty : t.minRunningDutyPct;
+      int nextMaxDuty = hasKey(kvs, kvCount, "max_running_duty_pct") ? (int)maxRunDuty : t.maxRunningDutyPct;
+      if (nextMinDuty < 20 || nextMinDuty > 85 || nextMaxDuty < nextMinDuty || nextMaxDuty > 100) {
+        sendAck(cmdId, "REJECTED", "INVALID_CALIBRATION_BOUNDS: running duty pct invalid", motor);
+        return;
+      }
+
+      if (hasKey(kvs, kvCount, "pulses_per_rev")) sensors.setPulsesPerRev((uint8_t)ppr);
+      if (hasKey(kvs, kvCount, "limit_max_rpm")) t.maxRpm = limitMaxRpm;
+      if (hasKey(kvs, kvCount, "limit_min_rpm")) t.minRpm = limitMinRpm;
+      if (hasKey(kvs, kvCount, "limit_temp_c")) t.maxTempC = limitTemp;
+      if (hasKey(kvs, kvCount, "limit_vib_rms")) t.maxVibrationRms = limitVib;
+      if (hasKey(kvs, kvCount, "demo_speed_reduction_factor")) t.demoSpeedReductionFactor = speedRed;
+      if (hasKey(kvs, kvCount, "min_start_duty_pct")) t.minStartDutyPct = (int)minStartDuty;
+      if (hasKey(kvs, kvCount, "kickstart_duration_ms")) t.kickstartDurationMs = (uint32_t)kickstartMs;
+      if (hasKey(kvs, kvCount, "min_running_duty_pct")) t.minRunningDutyPct = nextMinDuty;
+      if (hasKey(kvs, kvCount, "max_running_duty_pct")) t.maxRunningDutyPct = nextMaxDuty;
       if (hasKey(kvs, kvCount, "buzzer_active_high")) {
         t.buzzerActiveHigh = getBool(kvs, kvCount, "buzzer_active_high", DEFAULT_BUZZER_ACTIVE_HIGH);
-      }
-      float speedRed = getFloat(kvs, kvCount, "demo_speed_reduction_factor", -1.0f);
-      if (speedRed >= 0.30f && speedRed <= 0.90f) {
-        t.demoSpeedReductionFactor = speedRed;
       }
       if (hasKey(kvs, kvCount, "relearn_roms") && getBool(kvs, kvCount, "relearn_roms", false)) {
         sensors.relearnDS18B20Roms();

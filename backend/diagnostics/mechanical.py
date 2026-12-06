@@ -42,7 +42,17 @@ class MechanicalDiagnostics:
 
         cmd_rpm = float(telemetry.get("commanded_rpm", 0.0) or 0.0)
         act_rpm = float(telemetry.get("actual_rpm", 0.0) or 0.0)
-        temp = float(telemetry.get("temperature", 25.0) or 25.0)
+        temp_avg = float(telemetry.get("temperature", 25.0) or 25.0)
+        # Use individual DS18B20 probes for overtemperature protection instead of relying solely on average
+        probe_temps = [temp_avg]
+        for key in ("temperature_1", "temperature_2"):
+            v = telemetry.get(key)
+            if v is not None:
+                try:
+                    probe_temps.append(float(v))
+                except (TypeError, ValueError):
+                    pass
+        temp = max(probe_temps)
         vib = float(telemetry.get("vibration_rms", 0.0) or 0.0)
         ax = float(telemetry.get("acceleration_x", 0.0) or 0.0)
         ay = float(telemetry.get("acceleration_y", 0.0) or 0.0)

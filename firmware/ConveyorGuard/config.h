@@ -49,13 +49,17 @@
 // --- Hall Effect Sensor Geometry (A3144, 1 magnet/rev) ---
 #define DEFAULT_PULSES_PER_REV          1
 #define HALL_DEBOUNCE_US                2000UL  // 2 ms hardware noise filter
-#define HALL_ZERO_RPM_TIMEOUT_MS        1500UL  // Report 0 RPM if no pulse within 1.5s
+#define HALL_MIN_ZERO_TIMEOUT_MS        2500UL  // Floor for speed-aware zero-RPM timeout
 
-// --- PWM Configuration ---
+// --- PWM Configuration & Calibrated Breakaway Curve ---
 #define PWM_FREQ_HZ               20000 // 20 kHz (ultrasonic, quiet motor operation)
 #define PWM_RESOLUTION_BITS       8     // 0 - 255 duty
 #define PWM_CH_RPWM               0
 #define PWM_CH_LPWM               1
+#define DEFAULT_MIN_START_DUTY_PCT      60    // Initial breakaway duty (%)
+#define DEFAULT_KICKSTART_DURATION_MS   250UL // Brief static-friction breakaway window
+#define DEFAULT_MIN_RUNNING_DUTY_PCT    40    // Minimum steady running duty (%) at min RPM
+#define DEFAULT_MAX_RUNNING_DUTY_PCT    95    // Maximum running duty (%) at max RPM
 
 // --- Timing Intervals (Non-blocking millis) ---
 #define TELEMETRY_INTERVAL_MS     200UL   // 5 Hz structured telemetry

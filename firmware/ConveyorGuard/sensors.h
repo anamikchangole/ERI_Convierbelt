@@ -94,7 +94,7 @@ public:
   }
 
   // Non-blocking periodic acquisition
-  void update(float commandedRpm) {
+  void update(float commandedRpm, float minRpm = DEFAULT_MIN_MOTOR_RPM) {
     unsigned long now = millis();
 
     // 1. Fast loop: MPU6500 50 Hz accelerometer + RMS vibration
@@ -106,8 +106,8 @@ public:
     // 2. Async dual DS18B20 temperature loop
     updateDS18B20(now);
 
-    // 3. A3144 Hall RPM calculation
-    updateHallRpm(now, commandedRpm);
+    // 3. A3144 Hall RPM calculation (speed-aware zero timeout)
+    updateHallRpm(now, commandedRpm, minRpm);
   }
 
   const SensorTelemetry& getData() const { return _data; }
@@ -493,7 +493,14 @@ private:
     }
   }
 
-  void updateHallRpm(unsigned long now, float commandedRpm) {
+  static unsigned long computeHallZeroTimeoutMs(float minRpm, uint8_t pulsesPerRev) {
+    float effMinRpm = max(5.0f, minRpm);
+    uint8_t effPpr = max((uint8_t)1, pulsesPerRev);
+    float maxPulsePeriodMs = 60000.0f / (effMinRpm * (float)effPpr);
+    return max((unsigned long)HALL_MIN_ZERO_TIMEOUT_MS, (unsigned long)(maxPulsePeriodMs * 1.75f));
+  }
+
+  void updateHallRpm(unsigned long now, float commandedRpm, float minRpm) {
     uint32_t intervalUs = 0;
     bool newPulse = false;
 
@@ -506,13 +513,15 @@ private:
 
     if (newPulse) {
       _lastPulseSeenMs = now;
+      _hallMissingStartMs = 0;
     }
 
-    if (_lastPulseSeenMs == 0 || (now - _lastPulseSeenMs) > HALL_ZERO_RPM_TIMEOUT_MS) {
+    unsigned long zeroTimeoutMs = computeHallZeroTimeoutMs(minRpm, _pulsesPerRev);
+    if (_lastPulseSeenMs == 0 || (now - _lastPulseSeenMs) > zeroTimeoutMs) {
       _data.actualRpm = 0.0f;
       if (commandedRpm > 25.0f && _data.vibrationRms > 0.05f) {
         if (_hallMissingStartMs == 0) _hallMissingStartMs = now;
-        if (now - _hallMissingStartMs > 3000UL) {
+        if (now - _hallMissingStartMs > (zeroTimeoutMs + 1000UL)) {
           _data.hallStatus = SENSOR_STALE;
           _data.hallOperationEstablished = false;
         }
@@ -520,7 +529,7 @@ private:
         _hallMissingStartMs = 0;
         _data.hallStatus = SENSOR_HEALTHY;
       }
-    } else if (newPulse && intervalUs > 0) {
+    } else if (newPulse && _data.pulseCount >= 2 && intervalUs > 0) {
       _hallMissingStartMs = 0;
       float instantRpm = (60000000.0f / ((float)intervalUs * (float)_pulsesPerRev));
       if (instantRpm >= 0.0f && instantRpm <= 600.0f) {
@@ -530,13 +539,14 @@ private:
           _data.actualRpm = 0.65f * _data.actualRpm + 0.35f * instantRpm;
         }
         _data.hallStatus = SENSOR_HEALTHY;
-        if (_data.pulseCount >= 2) {
-          _data.hallOperationEstablished = true;
-        }
+        _data.hallOperationEstablished = true;
       } else {
         _data.hallStatus = SENSOR_INVALID_DATA;
         _data.hallOperationEstablished = false;
       }
+    } else if (newPulse && _data.pulseCount == 1) {
+      // First pulse detected cleanly without fabricating RPM from boot time
+      _data.hallStatus = SENSOR_HEALTHY;
     }
   }
 };

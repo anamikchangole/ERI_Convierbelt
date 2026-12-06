@@ -31,6 +31,14 @@ unsigned long lastTelemetryMs = 0;
 
 void IRAM_ATTR SensorManager::onHallPulseIsr() {
   uint32_t nowUs = (uint32_t)esp_timer_get_time();
+  if (_isrPulseCount == 0) {
+    // First pulse only latches baseline timestamp; never treat time since boot as 1 rev
+    _isrLastPulseUs = nowUs;
+    _isrPulseIntervalUs = 0;
+    _isrPulseCount = 1;
+    _isrNewPulse = true;
+    return;
+  }
   uint32_t delta = nowUs - _isrLastPulseUs;
   if (delta >= HALL_DEBOUNCE_US) {
     _isrPulseIntervalUs = delta;
@@ -85,11 +93,11 @@ void loop() {
   // 1. Poll and validate incoming serial commands
   commsProtocol.pollSerialCommands(sensorManager, motorController);
 
-  // 2. Non-blocking sensor acquisition
-  sensorManager.update(motorController.getCommandedRpm());
+  // 2. Non-blocking sensor acquisition (pass minRpm + PPR for speed-aware Hall timeout)
+  sensorManager.update(motorController.getCommandedRpm(), motorController.getThresholds().minRpm);
 
   // 3. Autonomous local hardware fault evaluation + 4-second demo timer
-  motorController.evaluateProtection(sensorManager.getData());
+  motorController.evaluateProtection(sensorManager.getData(), sensorManager.getPulsesPerRev());
 
   // 4. Emit periodic structured JSON telemetry at 5 Hz
   unsigned long now = millis();

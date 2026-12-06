@@ -240,7 +240,65 @@ export const ConveyorControlPage: React.FC<ConveyorControlPageProps> = ({
               Motor is locked due to a fault. Click <strong>Reset Fault</strong> first, then click <strong>Start Motor</strong>.
             </div>
           )}
+          {!simActive && hwConnected && !hwArmed && !faultLatched && (
+            <div className="text-xs text-amber-800 dark:text-amber-200 bg-amber-50 dark:bg-amber-500/15 border border-amber-200 dark:border-amber-500/30 px-3 py-2 rounded-lg">
+              Hardware is <strong>Disarmed</strong>. Click <strong>Arm HW</strong> in Step 1 first before clicking <strong>Start Motor</strong>.
+            </div>
+          )}
         </div>
+      </div>
+
+      {/* Motor Startup & BTS7960 Diagnostics */}
+      <div className="scada-card p-5 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
+              Motor Startup Diagnostics &amp; BTS7960 Output Monitor
+            </h3>
+            <p className="text-[11px] text-slate-500 dark:text-zinc-400">
+              Live hardware pin states, calibrated vs applied LEDC PWM duty, Hall pulses, and exact ESP32 ACK/NACK or shutdown reasons.
+            </p>
+          </div>
+          <span className={liveState?.motor_startup_diagnostics?.pwm_initialized !== false ? 'pill-green' : 'pill-red'}>
+            {liveState?.motor_startup_diagnostics?.pwm_initialized !== false ? 'LEDC PWM READY' : 'PWM INIT FAILED'}
+          </span>
+        </div>
+
+        {(() => {
+          const d = liveState?.motor_startup_diagnostics;
+          const ackDetail =
+            ackBanner?.detail ||
+            liveState?.command_acknowledgement?.detail ||
+            d?.last_ack_detail ||
+            '—';
+          return (
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5 text-xs">
+              {[
+                ['Hardware Armed', d ? (d.hardware_armed ? 'YES (ARMED)' : 'NO (DISARMED)') : '—'],
+                ['Start Req / Accept', d ? `${d.motor_start_requested ? 'Yes' : 'No'} / ${d.motor_start_accepted ? 'Accepted' : 'No'}` : '—'],
+                ['Target / Actual RPM', d ? `${d.target_rpm.toFixed(1)} / ${d.actual_rpm.toFixed(1)}` : '0.0 / 0.0'],
+                ['Calc / Applied PWM', d ? `${d.calculated_pwm_duty}% / ${d.applied_pwm_duty}%` : '0% / 0%'],
+                ['BTS7960 R_EN / L_EN', d ? `${d.r_en_state ? 'HIGH' : 'LOW'} / ${d.l_en_state ? 'HIGH' : 'LOW'}` : 'LOW / LOW'],
+                ['Hall Pulses', d ? String(d.hall_pulse_count) : '0'],
+              ].map(([label, val]) => (
+                <div key={label} className="p-2.5 rounded-lg bg-slate-50 dark:bg-zinc-900 border border-slate-200/70 dark:border-zinc-800">
+                  <div className="text-[10px] uppercase tracking-wider text-slate-400">{label}</div>
+                  <div className="font-mono font-semibold text-slate-900 dark:text-white mt-0.5 truncate">{val}</div>
+                </div>
+              ))}
+              <div className="col-span-2 sm:col-span-3 p-2.5 rounded-lg bg-slate-50 dark:bg-zinc-900 border border-slate-200/70 dark:border-zinc-800">
+                <div className="text-[10px] uppercase tracking-wider text-slate-400">Last Exact ACK / NACK Detail</div>
+                <div className="font-mono font-semibold text-indigo-700 dark:text-indigo-300 mt-0.5 break-all">{ackDetail}</div>
+              </div>
+              <div className="col-span-2 sm:col-span-3 p-2.5 rounded-lg bg-slate-50 dark:bg-zinc-900 border border-slate-200/70 dark:border-zinc-800">
+                <div className="text-[10px] uppercase tracking-wider text-slate-400">Exact Motor Shutdown / Latch Reason</div>
+                <div className="font-mono font-semibold text-rose-700 dark:text-rose-300 mt-0.5 break-all">
+                  {d?.motor_shutdown_reason || liveState?.telemetry?.fault_reason || 'NONE'}
+                </div>
+              </div>
+            </div>
+          );
+        })()}
       </div>
 
       {ackBanner && (

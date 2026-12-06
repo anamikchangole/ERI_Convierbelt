@@ -73,6 +73,10 @@ export const SettingsPage: React.FC = () => {
     heartbeat_timeout_sec: 5.0,
     buzzer_active_high: true,
     demo_speed_reduction_factor: 0.65,
+    min_start_duty_pct: 60,
+    kickstart_duration_ms: 250,
+    min_running_duty_pct: 40,
+    max_running_duty_pct: 95,
     redundant_sensors_json: {
       ds18b20_count: 2,
       mpu6050_count: 1,
@@ -633,6 +637,29 @@ export const SettingsPage: React.FC = () => {
                         </td>
                         <td className="py-3 px-4 font-mono">ratio</td>
                       </tr>
+                      {[
+                        { tag: 'MIN_START_DUTY', desc: 'Breakaway Kickstart Duty (25–95%)', key: 'min_start_duty_pct', def: 60, min: 25, max: 95, step: 5, unit: '%' },
+                        { tag: 'KICKSTART_MS', desc: 'Kickstart Breakaway Duration (0–600 ms)', key: 'kickstart_duration_ms', def: 250, min: 0, max: 600, step: 50, unit: 'ms' },
+                        { tag: 'MIN_RUN_DUTY', desc: 'Calibrated Minimum Running Duty (20–85%)', key: 'min_running_duty_pct', def: 40, min: 20, max: 85, step: 5, unit: '%' },
+                        { tag: 'MAX_RUN_DUTY', desc: 'Calibrated Maximum Running Duty (40–100%)', key: 'max_running_duty_pct', def: 95, min: 40, max: 100, step: 5, unit: '%' },
+                      ].map((row) => (
+                        <tr key={row.tag}>
+                          <td className="py-3 px-4 font-mono font-semibold text-[#4F39F6] dark:text-indigo-400">{row.tag}</td>
+                          <td className="py-3 px-4 font-semibold text-slate-900 dark:text-white">{row.desc}</td>
+                          <td className="py-3 px-4">
+                            <input
+                              type="number"
+                              step={row.step}
+                              min={row.min}
+                              max={row.max}
+                              value={form[row.key] ?? row.def}
+                              onChange={(e) => setForm({ ...form, [row.key]: Number(e.target.value) })}
+                              className="w-28 bg-white dark:bg-black border border-slate-200 dark:border-zinc-700 px-2.5 py-1.5 rounded-lg font-mono text-xs font-bold text-slate-900 dark:text-white"
+                            />
+                          </td>
+                          <td className="py-3 px-4 font-mono">{row.unit}</td>
+                        </tr>
+                      ))}
                     </tbody>
                   </table>
                 </div>

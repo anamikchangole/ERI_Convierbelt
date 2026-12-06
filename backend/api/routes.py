@@ -81,6 +81,10 @@ class CalibrationUpdateRequest(BaseModel):
     heartbeat_timeout_sec: float = Field(ge=1.0, le=60.0)
     buzzer_active_high: Optional[bool] = None
     demo_speed_reduction_factor: Optional[float] = Field(default=None, ge=0.30, le=0.90)
+    min_start_duty_pct: int = Field(default=60, ge=25, le=95)
+    kickstart_duration_ms: int = Field(default=250, ge=0, le=600)
+    min_running_duty_pct: int = Field(default=40, ge=20, le=85)
+    max_running_duty_pct: int = Field(default=95, ge=40, le=100)
     relearn_roms: bool = False
     redundant_sensors_json: Dict[str, Any] = Field(default_factory=dict)
 
@@ -112,6 +116,17 @@ class TelemetryIngestRequest(BaseModel):
     acceleration_y: float = 0.0
     acceleration_z: float = 9.81
     pwm_duty: int = 0
+    calculated_pwm_duty: Optional[int] = None
+    applied_pwm_duty: Optional[int] = None
+    pwm_initialized: Optional[bool] = None
+    r_en_state: Optional[bool] = None
+    l_en_state: Optional[bool] = None
+    motor_start_requested: Optional[bool] = None
+    motor_start_accepted: Optional[bool] = None
+    motor_shutdown_reason: Optional[str] = None
+    last_ack_cmd_id: Optional[str] = None
+    last_ack_status: Optional[str] = None
+    last_ack_detail: Optional[str] = None
     hall_pulse_count: int = 0
     hall_operation_established: Optional[bool] = None
     motor_status: Optional[str] = None
@@ -554,6 +569,9 @@ def send_motor_command(req: MotorCommandRequest, db: Database = Depends(get_db))
             "timestamp": now_dt,
         }
     )
+    if runtime.safety_engine.latest_state:
+        runtime.safety_engine.latest_state["command_acknowledgement"] = result
+        runtime.ws_hub.broadcast_threadsafe(runtime.safety_engine.latest_state)
     return result
 
 
@@ -598,6 +616,17 @@ def ingest_telemetry(req: TelemetryIngestRequest):
         "acceleration_y": req.acceleration_y,
         "acceleration_z": req.acceleration_z,
         "pwm_duty": req.pwm_duty,
+        "calculated_pwm_duty": req.calculated_pwm_duty if req.calculated_pwm_duty is not None else req.pwm_duty,
+        "applied_pwm_duty": req.applied_pwm_duty if req.applied_pwm_duty is not None else req.pwm_duty,
+        "pwm_initialized": req.pwm_initialized if req.pwm_initialized is not None else True,
+        "r_en_state": req.r_en_state if req.r_en_state is not None else (motor_status == "RUNNING"),
+        "l_en_state": req.l_en_state if req.l_en_state is not None else (motor_status == "RUNNING"),
+        "motor_start_requested": req.motor_start_requested,
+        "motor_start_accepted": req.motor_start_accepted,
+        "motor_shutdown_reason": req.motor_shutdown_reason,
+        "last_ack_cmd_id": req.last_ack_cmd_id,
+        "last_ack_status": req.last_ack_status,
+        "last_ack_detail": req.last_ack_detail,
         "hall_pulse_count": req.hall_pulse_count,
         "hall_operation_established": req.hall_operation_established,
         "motor_status": motor_status,
@@ -1093,12 +1122,21 @@ def get_calibration(db: Database = Depends(get_db)):
         "heartbeat_timeout_sec": cal["heartbeat_timeout_sec"],
         "buzzer_active_high": cal.get("buzzer_active_high", settings.buzzer_active_high),
         "demo_speed_reduction_factor": cal.get("demo_speed_reduction_factor", 0.65),
+        "min_start_duty_pct": cal.get("min_start_duty_pct", 60),
+        "kickstart_duration_ms": cal.get("kickstart_duration_ms", 250),
+        "min_running_duty_pct": cal.get("min_running_duty_pct", 40),
+        "max_running_duty_pct": cal.get("max_running_duty_pct", 95),
         "redundant_sensors_json": cal.get("redundant_sensors_json") or {},
     }
 
 
 @router.put("/calibration")
 def update_calibration(req: CalibrationUpdateRequest, db: Database = Depends(get_db)):
+    if req.min_safe_rpm >= req.max_safe_rpm:
+        raise HTTPException(status_code=422, detail="min_safe_rpm must be less than max_safe_rpm")
+    if req.min_running_duty_pct > req.max_running_duty_pct:
+        raise HTTPException(status_code=422, detail="min_running_duty_pct must be <= max_running_duty_pct")
+
     buzzer_high = req.buzzer_active_high if req.buzzer_active_high is not None else settings.buzzer_active_high
     speed_reduction = req.demo_speed_reduction_factor if req.demo_speed_reduction_factor is not None else 0.65
     db["calibration_settings"].update_one(
@@ -1114,6 +1152,10 @@ def update_calibration(req: CalibrationUpdateRequest, db: Database = Depends(get
                 "heartbeat_timeout_sec": req.heartbeat_timeout_sec,
                 "buzzer_active_high": buzzer_high,
                 "demo_speed_reduction_factor": speed_reduction,
+                "min_start_duty_pct": req.min_start_duty_pct,
+                "kickstart_duration_ms": req.kickstart_duration_ms,
+                "min_running_duty_pct": req.min_running_duty_pct,
+                "max_running_duty_pct": req.max_running_duty_pct,
                 "redundant_sensors_json": req.redundant_sensors_json,
                 "updated_at": utcnow(),
             }
@@ -1130,8 +1172,13 @@ def update_calibration(req: CalibrationUpdateRequest, db: Database = Depends(get
                 "limit_temp_c": req.max_safe_temp_c,
                 "limit_vib_rms": req.max_safe_vibration_rms,
                 "limit_max_rpm": req.max_safe_rpm,
+                "limit_min_rpm": req.min_safe_rpm,
                 "buzzer_active_high": 1 if buzzer_high else 0,
                 "demo_speed_reduction_factor": speed_reduction,
+                "min_start_duty_pct": req.min_start_duty_pct,
+                "kickstart_duration_ms": req.kickstart_duration_ms,
+                "min_running_duty_pct": req.min_running_duty_pct,
+                "max_running_duty_pct": req.max_running_duty_pct,
                 "relearn_roms": req.relearn_roms,
             },
         )

@@ -91,9 +91,10 @@ public:
 #if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
     bool rPwmOk = ledcAttach(PIN_BTS_RPWM, PWM_FREQ_HZ, PWM_RESOLUTION_BITS);
     bool rZeroOk = rPwmOk ? ledcWrite(PIN_BTS_RPWM, 0) : false;
-    _ledcActualFreqHz = rPwmOk ? ledcReadFreq(PIN_BTS_RPWM) : 0;
     _ledcReadDutyRaw = rZeroOk ? ledcRead(PIN_BTS_RPWM) : 0;
-    _rpwmAttachedLedc = (rPwmOk && rZeroOk && _ledcActualFreqHz > 0);
+    // ESP32 Arduino Core 3.x ledcReadFreq() returns 0 whenever duty==0
+    _ledcActualFreqHz = (_ledcReadDutyRaw > 0) ? ledcReadFreq(PIN_BTS_RPWM) : ((rPwmOk && rZeroOk) ? PWM_FREQ_HZ : 0);
+    _rpwmAttachedLedc = (rPwmOk && rZeroOk);
     return _rpwmAttachedLedc;
 #else
     ledcSetup(PWM_CH_RPWM, PWM_FREQ_HZ, PWM_RESOLUTION_BITS);
@@ -1289,8 +1290,9 @@ private:
 #if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
     bool ok = ledcWrite(PIN_BTS_RPWM, pwmVal);
     if (ok) {
-      _ledcActualFreqHz = ledcReadFreq(PIN_BTS_RPWM);
       _ledcReadDutyRaw = ledcRead(PIN_BTS_RPWM);
+      // Core 3.x ledcReadFreq() returns 0 whenever duty==0; reads hardware frequency once duty > 0
+      _ledcActualFreqHz = (_ledcReadDutyRaw > 0) ? ledcReadFreq(PIN_BTS_RPWM) : PWM_FREQ_HZ;
     }
     return ok;
 #else

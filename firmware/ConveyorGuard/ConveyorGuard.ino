@@ -128,6 +128,7 @@ void loop() {
       wifiTelemetry.isEnabled(),
       wifiTelemetry.isConnected(),
       wifiTelemetry.getWifiStatusCode(),
+      wifiTelemetry.getDisconnectReason(),
       wifiTelemetry.isAuthOk(),
       wifiTelemetry.getLastHttpCode(),
       wifiTelemetry.getPostCount()

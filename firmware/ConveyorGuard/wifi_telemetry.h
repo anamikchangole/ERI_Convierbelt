@@ -5,6 +5,7 @@
 #include <HTTPClient.h>
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
+#include <esp_wifi.h>
 #include "config.h"
 #include "sensors.h"
 #include "motor_protection.h"
@@ -41,6 +42,25 @@ public:
       Serial.println("{\"type\":\"wifi_status\",\"enabled\":false,\"detail\":\"Set CONVEYORGUARD_WIFI_SSID & CONVEYORGUARD_WIFI_PASSWORD in secrets.h to enable direct 10s Wi-Fi cloud ingest\"}");
       return;
     }
+
+    s_instance = this;
+    WiFi.mode(WIFI_STA);
+    WiFi.setSleep(false);
+    WiFi.setAutoReconnect(true);
+    WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
+    WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL);
+    WiFi.setMinSecurity(WIFI_AUTH_OPEN);
+    WiFi.onEvent(onWifiEvent);
+
+    // Enable 2.4 GHz channels 1-13 (India / IN) instead of default US 1-11
+    wifi_country_t country = {
+      .cc = "IN",
+      .schan = 1,
+      .nchan = 13,
+      .max_tx_power = 20,
+      .policy = WIFI_COUNTRY_POLICY_MANUAL
+    };
+    esp_wifi_set_country(&country);
 
     xTaskCreatePinnedToCore(
       wifiTaskEntry,
@@ -84,11 +104,13 @@ public:
   bool isEnabled() const { return _enabled; }
   bool isConnected() const { return _wifiConnected; }
   int getWifiStatusCode() const { return _wifiStatusCode; }
+  int getDisconnectReason() const { return _lastDisconnectReason; }
   bool isAuthOk() const { return _authOk; }
   int getLastHttpCode() const { return _lastHttpCode; }
   uint32_t getPostCount() const { return _postCount; }
 
 private:
+  inline static WifiTelemetryClient* s_instance = nullptr;
   SemaphoreHandle_t _mutex = nullptr;
   TaskHandle_t _taskHandle = nullptr;
 
@@ -102,10 +124,12 @@ private:
   bool _enabled = false;
   volatile bool _wifiConnected = false;
   volatile int _wifiStatusCode = 0;
+  volatile int _lastDisconnectReason = 0;
   volatile bool _authOk = false;
   volatile int _lastHttpCode = 0;
   volatile uint32_t _postCount = 0;
   bool _simStoppedOnce = false;
+  bool _scanPrintedOnce = false;
   unsigned long _lastWifiBeginMs = 0;
 
   bool _hasPendingTelemetry = false;
@@ -276,12 +300,49 @@ private:
     return json.substring(q1 + 1, q2);
   }
 
+  static void onWifiEvent(WiFiEvent_t event, WiFiEventInfo_t info) {
+    if (s_instance == nullptr) return;
+    if (event == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) {
+      s_instance->_lastDisconnectReason = (int)info.wifi_sta_disconnected.reason;
+    } else if (event == ARDUINO_EVENT_WIFI_STA_GOT_IP) {
+      s_instance->_lastDisconnectReason = 0;
+    }
+  }
+
+  void printDiagnosticScan() {
+    int n = WiFi.scanNetworks(false, false);
+    bool targetSeen = false;
+    Serial.print("{\"type\":\"wifi_scan\",\"channels\":\"1-13(2.4GHz)\",\"count\":");
+    Serial.print(n);
+    Serial.print(",\"networks\":[");
+    int limit = min(n, 10);
+    for (int i = 0; i < limit; i++) {
+      String foundSsid = WiFi.SSID(i);
+      if (foundSsid == _ssid) targetSeen = true;
+      if (i > 0) Serial.print(",");
+      Serial.print("{\"ssid\":\"");
+      Serial.print(foundSsid);
+      Serial.print("\",\"ch\":");
+      Serial.print(WiFi.channel(i));
+      Serial.print(",\"rssi\":");
+      Serial.print(WiFi.RSSI(i));
+      Serial.print(",\"enc\":");
+      Serial.print((int)WiFi.encryptionType(i));
+      Serial.print("}");
+    }
+    Serial.print("],\"target_found_24ghz\":");
+    Serial.print(targetSeen ? "true" : "false");
+    Serial.println("}");
+    WiFi.scanDelete();
+  }
+
   bool ensureWifiConnected() {
     wl_status_t st = WiFi.status();
     _wifiStatusCode = (int)st;
     if (st == WL_CONNECTED) {
       if (!_wifiConnected) {
         _wifiConnected = true;
+        _scanPrintedOnce = false;
         Serial.printf("{\"type\":\"wifi_status\",\"connected\":true,\"ip\":\"%s\",\"rssi\":%d}\n",
                       WiFi.localIP().toString().c_str(), WiFi.RSSI());
       }
@@ -291,17 +352,18 @@ private:
     _wifiConnected = false;
     unsigned long now = millis();
     if (_lastWifiBeginMs == 0 || (now - _lastWifiBeginMs) >= 20000UL) {
-      WiFi.mode(WIFI_STA);
-      WiFi.setSleep(false);
-      WiFi.setAutoReconnect(true);
       if (_lastWifiBeginMs > 0) {
+        if (!_scanPrintedOnce) {
+          _scanPrintedOnce = true;
+          printDiagnosticScan();
+        }
         WiFi.disconnect(false);
         vTaskDelay(pdMS_TO_TICKS(100));
       }
       WiFi.begin(_ssid.c_str(), _password.c_str());
       _lastWifiBeginMs = now;
-      Serial.printf("{\"type\":\"wifi_status\",\"connected\":false,\"status_code\":%d,\"detail\":\"Connecting to 2.4GHz WiFi\"}\n",
-                    (int)st);
+      Serial.printf("{\"type\":\"wifi_status\",\"connected\":false,\"status_code\":%d,\"disconnect_reason\":%d,\"detail\":\"Connecting to 2.4GHz WiFi (ch 1-13)\"}\n",
+                    (int)st, _lastDisconnectReason);
     }
 
     unsigned long waitStart = millis();
@@ -312,6 +374,7 @@ private:
     _wifiStatusCode = (int)st;
     _wifiConnected = (st == WL_CONNECTED);
     if (_wifiConnected) {
+      _scanPrintedOnce = false;
       Serial.printf("{\"type\":\"wifi_status\",\"connected\":true,\"ip\":\"%s\",\"rssi\":%d}\n",
                     WiFi.localIP().toString().c_str(), WiFi.RSSI());
     }

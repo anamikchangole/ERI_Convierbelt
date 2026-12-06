@@ -45,6 +45,7 @@ public:
                      bool wifiEnabled = false,
                      bool wifiConnected = false,
                      int wifiStatusCode = 0,
+                     int wifiReason = 0,
                      bool wifiAuthOk = false,
                      int wifiHttpCode = 0,
                      uint32_t wifiPosts = 0) {
@@ -302,6 +303,8 @@ public:
     Serial.print(wifiConnected ? "true" : "false");
     Serial.print(",\"wifi_status_code\":");
     Serial.print(wifiStatusCode);
+    Serial.print(",\"wifi_reason\":");
+    Serial.print(wifiReason);
     Serial.print(",\"wifi_auth_ok\":");
     Serial.print(wifiAuthOk ? "true" : "false");
     Serial.print(",\"wifi_http_code\":");

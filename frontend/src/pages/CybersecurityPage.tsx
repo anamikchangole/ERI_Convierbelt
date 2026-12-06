@@ -88,6 +88,15 @@ export const CybersecurityPage: React.FC<{ liveState: LiveState | null }> = ({ l
           <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
             {sv?.description || 'Password check, digital seal (HMAC), old-message blocking, and sensor sanity checks are all working normally.'}
           </p>
+          {liveState?.simulated_evidence?.rejected_command && (
+            <div className="p-3 rounded-lg bg-rose-50 dark:bg-rose-500/10 border border-rose-200 dark:border-rose-500/30 text-xs text-rose-900 dark:text-rose-200 space-y-1">
+              <div className="font-semibold">Latest Rejected Command Validation Test</div>
+              <div className="font-mono text-[11px]">
+                Command: {liveState.simulated_evidence.rejected_command.cmd || liveState.simulated_evidence.rejected_command.command || 'START_MOTOR'} · Reason:{' '}
+                {liveState.simulated_evidence.rejected_command.rejection_reason || 'Unauthorized'}
+              </div>
+            </div>
+          )}
         </div>
 
         <div className="scada-card p-5 space-y-3">

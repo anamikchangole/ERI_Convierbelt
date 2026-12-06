@@ -3,6 +3,7 @@
 .env.*
 !.env.example
 !frontend/.env.production
+firmware/ConveyorGuard/secrets.h
 
 # Python
 .venv/

@@ -56,7 +56,7 @@ function AuthenticatedDashboard({
   const { prefs } = usePreferences();
   const [activeTab, setActiveTab] = useState<NavTab>('overview');
   const [toast, setToast] = useState<{ title: string; detail: string } | null>(null);
-  const { liveState, history, wsConnected, simStatus, mlMetadata, counts, refreshState } = useLiveStream(
+  const { liveState, history, wsConnected, simStatus, hardwareDemo, mlMetadata, counts, refreshState } = useLiveStream(
     prefs.chartBufferSize
   );
   const prevFaultIdRef = useRef<string | null>(null);
@@ -79,12 +79,42 @@ function AuthenticatedDashboard({
   }, [liveState?.active_incident?.incident_id, prefs.audibleAlerts, prefs.toastNotifications]);
 
   const simActive = Boolean(simStatus?.active);
+  const hwDemoActive = Boolean(hardwareDemo?.active || (hardwareDemo?.demo_state && hardwareDemo.demo_state !== 'IDLE'));
+  const persistentWarning =
+    liveState && liveState.operational_state !== 'NORMAL'
+      ? {
+          state: liveState.operational_state,
+          systemState: liveState.system_state || liveState.telemetry?.system_state || 'STOPPED',
+          incidentId: liveState.active_incident?.incident_id || hardwareDemo?.active_incident_id || null,
+          subtype:
+            liveState.active_incident?.probable_subtype ||
+            liveState.mechanical_diagnosis?.fault_subtype ||
+            liveState.security_verdict?.attack_type ||
+            liveState.operational_state,
+          isDemo: Boolean(liveState.simulated_evidence || hardwareDemo?.mode === 'HARDWARE_DEMO'),
+          genuineFault: Boolean(liveState.genuine_fault_active),
+        }
+      : null;
 
   const handleQuickStop = async () => {
-    await api.sendCommand({
-      cmd: 'STOP_MOTOR',
-      mode: simActive ? 'SIMULATION' : 'HARDWARE',
-    });
+    if (hardwareDemo?.mode === 'HARDWARE_DEMO') {
+      await api.stopSim('HARDWARE_DEMO');
+    } else {
+      await api.sendCommand({
+        cmd: 'STOP_MOTOR',
+        mode: simActive ? 'SIMULATION' : 'HARDWARE',
+      });
+    }
+    refreshState();
+  };
+
+  const handleResolveBannerIncident = async () => {
+    if (!persistentWarning?.incidentId) return;
+    await api.resolveIncident(
+      persistentWarning.incidentId,
+      'RESOLVED',
+      'Resolved by operator via persistent alert banner.'
+    );
     refreshState();
   };
 
@@ -94,7 +124,7 @@ function AuthenticatedDashboard({
         activeTab={activeTab}
         onSelect={setActiveTab}
         openIncidents={counts?.open_incidents || 0}
-        simActive={simActive}
+        simActive={simActive || hwDemoActive}
       />
 
       <div className="flex-1 flex flex-col min-w-0">
@@ -108,6 +138,47 @@ function AuthenticatedDashboard({
           onNavigate={setActiveTab}
           onLogout={onLogout}
         />
+
+        {persistentWarning && (
+          <div className="mx-6 mt-3 px-4 py-3 bg-rose-50 dark:bg-rose-950/60 border border-rose-300 dark:border-rose-600/50 text-rose-950 dark:text-rose-100 rounded-2xl shadow-sm flex flex-wrap items-center justify-between gap-3 text-xs">
+            <div className="flex items-start gap-2.5">
+              <AlertTriangle className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
+              <div>
+                <div className="font-bold flex flex-wrap items-center gap-2">
+                  <span>ACTIVE {persistentWarning.state.replace('_', ' ')}: {persistentWarning.subtype}</span>
+                  <span className="pill-red">{persistentWarning.systemState}</span>
+                  {persistentWarning.genuineFault && <span className="pill-amber">GENUINE HARDWARE FAULT</span>}
+                  {persistentWarning.isDemo && !persistentWarning.genuineFault && (
+                    <span className="pill-indigo">HARDWARE DEMO</span>
+                  )}
+                </div>
+                {hardwareDemo?.mode === 'HARDWARE_DEMO' && (
+                  <div className="text-[11px] opacity-85 mt-0.5">
+                    Recovery Checklist: Stop Simulation ({hardwareDemo.simulation_stopped ? 'Done' : 'Pending'}) · Resolve Incident ({hardwareDemo.incident_resolved ? 'Done' : 'Pending'})
+                  </div>
+                )}
+              </div>
+            </div>
+            <div className="flex items-center gap-2 flex-wrap">
+              {hardwareDemo?.mode === 'HARDWARE_DEMO' && !hardwareDemo.simulation_stopped && (
+                <button
+                  onClick={handleQuickStop}
+                  className="px-3 py-1.5 bg-amber-600 hover:bg-amber-500 text-white rounded-full font-semibold"
+                >
+                  Stop Simulation
+                </button>
+              )}
+              {persistentWarning.incidentId && !(hardwareDemo?.mode === 'HARDWARE_DEMO' && hardwareDemo.incident_resolved) && (
+                <button
+                  onClick={handleResolveBannerIncident}
+                  className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-full font-semibold"
+                >
+                  Resolve Incident
+                </button>
+              )}
+            </div>
+          </div>
+        )}
 
         {toast && (
           <div className="mx-6 mt-3 px-4 py-2.5 bg-rose-600 text-white rounded-2xl shadow-md flex items-center justify-between text-xs">
@@ -142,7 +213,14 @@ function AuthenticatedDashboard({
           {activeTab === 'xai' && (
             <XaiAnalysisPage liveState={liveState} mlMetadata={mlMetadata} onRefresh={refreshState} />
           )}
-          {activeTab === 'simulator' && <SimulatorPage simStatus={simStatus} onRefresh={refreshState} />}
+          {activeTab === 'simulator' && (
+            <SimulatorPage
+              simStatus={simStatus}
+              hardwareDemo={hardwareDemo}
+              liveState={liveState}
+              onRefresh={refreshState}
+            />
+          )}
           {activeTab === 'incidents' && <IncidentHistoryPage />}
           {activeTab === 'reports' && <ReportsPage />}
           {activeTab === 'settings' && <SettingsPage />}

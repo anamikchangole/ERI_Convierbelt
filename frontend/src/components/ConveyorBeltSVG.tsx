@@ -56,7 +56,7 @@ export const ConveyorBeltSVG: React.FC<ConveyorBeltSVGProps> = ({ liveState }) =
   const rollerHighlight =
     hasData &&
     opState !== 'NORMAL' &&
-    (affected.includes('roller') || affected.includes('bearing') || affected.includes('mpu6050'));
+    (affected.includes('roller') || affected.includes('bearing') || affected.includes('mpu6050') || affected.includes('mpu6500'));
   const beltHighlight =
     hasData &&
     opState !== 'NORMAL' &&
@@ -65,7 +65,14 @@ export const ConveyorBeltSVG: React.FC<ConveyorBeltSVGProps> = ({ liveState }) =
   const sensorHealth = liveState?.telemetry?.sensor_health || {};
   const sensorColor = (name: string) => {
     if (!hasData) return '#94a3b8';
-    return sensorHealth[name] && sensorHealth[name] !== 'HEALTHY' ? '#e11d48' : '#10b981';
+    const aliases: Record<string, string[]> = {
+      DS18B20: ['DS18B20', 'DS18B20_1', 'DS18B20_2'],
+      MPU6500: ['MPU6500', 'MPU6050'],
+      A3144: ['A3144'],
+    };
+    const keys = aliases[name] || [name];
+    const hasFault = keys.some((k) => sensorHealth[k] && sensorHealth[k] !== 'HEALTHY');
+    return hasFault ? '#e11d48' : '#10b981';
   };
 
   const boxPositions = [0, 1, 2].map((i) => {
@@ -221,8 +228,8 @@ export const ConveyorBeltSVG: React.FC<ConveyorBeltSVGProps> = ({ liveState }) =
         </g>
 
         <g transform="translate(544, 166)">
-          <rect width="98" height="22" rx="8" fill={cardSurface} stroke={sensorColor('MPU6050')} strokeWidth="1.4" />
-          <circle cx="11" cy="11" r="3.5" fill={sensorColor('MPU6050')} />
+          <rect width="98" height="22" rx="8" fill={cardSurface} stroke={sensorColor('MPU6500')} strokeWidth="1.4" />
+          <circle cx="11" cy="11" r="3.5" fill={sensorColor('MPU6500')} />
           <text x="55" y="14" textAnchor="middle" fill={textPrimary} fontSize="9" fontWeight="600" fontFamily="monospace">
             Shake Sensor
           </text>

@@ -79,6 +79,13 @@ def init_db() -> None:
         ],
         name="ix_incidents_active_dedup",
     )
+    db["incidents"].create_index(
+        [("device_id", ASCENDING), ("scenario_run_id", ASCENDING)],
+        name="ix_incidents_device_scenario_run",
+    )
+
+    db["scenario_runs"].create_index([("scenario_run_id", ASCENDING)], unique=True)
+    db["scenario_runs"].create_index([("started_at", DESCENDING)])
 
     db["command_logs"].create_index([("cmd_id", ASCENDING)], unique=True)
     db["command_logs"].create_index([("timestamp", DESCENDING)])
@@ -125,8 +132,9 @@ def init_db() -> None:
                 "max_safe_temp_c": settings.max_safe_temp_c,
                 "max_safe_vibration_rms": settings.max_safe_vibration_rms,
                 "heartbeat_timeout_sec": settings.heartbeat_timeout_sec,
+                "buzzer_active_high": settings.buzzer_active_high,
                 "redundant_sensors_json": {
-                    "ds18b20_count": 1,
+                    "ds18b20_count": 2,
                     "mpu6050_count": 1,
                     "independent_belt_rpm_sensor": False,
                 },

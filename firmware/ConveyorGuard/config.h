@@ -3,25 +3,33 @@
 
 #include <Arduino.h>
 
+#if defined(__has_include)
+  #if __has_include("secrets.h")
+    #include "secrets.h"
+  #endif
+#endif
+
 // ============================================================================
-// ConveyorGuard AI - ESP32 Hardware Pinout & Configuration
+// ConveyorGuard AI - ESP32 Hardware Pinout & Configuration (Final Hardware)
 // ============================================================================
-// WARNING: Do not modify GPIO assignments without documented hardware revision.
-// Hardware: ESP32 DevKit V1 (ESP32-WROOM-32)
+// Hardware: ESP32 Dev Module (ESP32-WROOM-32)
+// Sensors : 2x DS18B20 (GPIO4 OneWire), MPU6500 (I2C 0x68, WHO_AM_I 0x70),
+//           A3144 Digital Hall Sensor (GPIO32 falling-edge ISR, 1 magnet/rev)
+// INA226  : Physically removed — not required anywhere.
 
 #define DEVICE_ID                 "CONVEYOR-01"
-#define FIRMWARE_VERSION          "1.0.0"
+#define FIRMWARE_VERSION          "2.0.0"
 #define SERIAL_BAUD_RATE          115200
 
 // --- Sensor Pins ---
-#define PIN_DS18B20_DATA          4     // OneWire temperature sensor
-#define PIN_I2C_SDA               21    // I2C bus: MPU6050 (0x68)
+#define PIN_DS18B20_DATA          4     // OneWire bus: DS18B20 Sensor 1 & Sensor 2
+#define PIN_I2C_SDA               21    // I2C bus: MPU6500 (0x68, WHO_AM_I 0x70)
 #define PIN_I2C_SCL               22    // I2C bus clock
-#define PIN_HALL_SENSOR           32    // A3144 Hall effect sensor (interrupt-capable)
+#define PIN_HALL_SENSOR           32    // A3144 digital Hall sensor (falling-edge ISR)
 
 // --- BTS7960 Motor Driver Pins ---
-#define PIN_BTS_RPWM              25    // Forward PWM
-#define PIN_BTS_LPWM              26    // Reverse PWM (kept 0 for unidirectional safety)
+#define PIN_BTS_RPWM              25    // Forward PWM (20 kHz)
+#define PIN_BTS_LPWM              26    // Reverse PWM (held 0 for unidirectional safety)
 #define PIN_BTS_R_EN              27    // Forward enable
 #define PIN_BTS_L_EN              14    // Reverse enable
 
@@ -29,13 +37,17 @@
 #define PIN_LED_GREEN_RUN         18    // Green LED - RUN
 #define PIN_LED_RED_STOP          19    // Red LED   - STOP
 #define PIN_LED_YELLOW_ALERT      23    // Yellow LED - ALERT
-#define PIN_BUZZER_CTRL           33    // 5V Active Buzzer via BC547 NPN driver
+#define PIN_BUZZER_CTRL           13    // Buzzer on GPIO13
+#define DEFAULT_BUZZER_ACTIVE_HIGH true // Active-HIGH confirmed (configurable)
 
-// --- I2C Addresses ---
-#define I2C_ADDR_MPU6050          0x68
+// --- I2C Addresses & Chip IDs ---
+#define I2C_ADDR_MPU6500          0x68
+#define MPU_WHO_AM_I_6500         0x70
+#define MPU_WHO_AM_I_6050         0x68
+#define MPU_WHO_AM_I_9250         0x71
 
-// --- Hall Effect Sensor Geometry ---
-#define DEFAULT_PULSES_PER_REV          1       // Number of magnets per shaft revolution
+// --- Hall Effect Sensor Geometry (A3144, 1 magnet/rev) ---
+#define DEFAULT_PULSES_PER_REV          1
 #define HALL_DEBOUNCE_US                2000UL  // 2 ms hardware noise filter
 #define HALL_ZERO_RPM_TIMEOUT_MS        1500UL  // Report 0 RPM if no pulse within 1.5s
 
@@ -47,21 +59,34 @@
 
 // --- Timing Intervals (Non-blocking millis) ---
 #define TELEMETRY_INTERVAL_MS     200UL   // 5 Hz structured telemetry
-#define SENSOR_FAST_INTERVAL_MS   20UL    // 50 Hz MPU6050 sampling
+#define SENSOR_FAST_INTERVAL_MS   20UL    // 50 Hz MPU6500 sampling
 #define TEMP_CONV_INTERVAL_MS     1000UL  // 1 Hz DS18B20 async conversion cycle
 #define HEARTBEAT_TIMEOUT_MS      5000UL  // Comm timeout triggers safe stop
+#define SENSOR_FRESH_MAX_AGE_MS   4000UL  // Max sensor reading age for motor arm/start
+#define DEMO_DURATION_MS          4000UL  // Bounded 4-second hardware demonstration timer
 #define WDT_TIMEOUT_SECONDS       8       // ESP32 Task Watchdog timeout
 
 // --- Default Local Autonomous Protection Thresholds ---
 // These operate independently of Python backend, AI model, or Frontend.
 #define DEFAULT_MAX_MOTOR_RPM           180.0f
+#define DEFAULT_MIN_MOTOR_RPM           20.0f
 #define DEFAULT_MAX_TEMP_C              65.0f
 #define DEFAULT_MAX_VIBRATION_RMS       1.80f   // m/s^2 dynamic RMS
-#define DEFAULT_STALL_TIMEOUT_MS        2500UL  // Commanded > 20 RPM but actual < 5 RPM
+#define DEFAULT_STALL_TIMEOUT_MS        2500UL  // Commanded > 25 RPM but actual < 5 RPM
+#define DEFAULT_DEMO_SPEED_REDUCTION    0.65f   // Safe bounded speed factor during mech demo
 
 // --- Security / Command Validation ---
-// Shared local session token for command authorization (configurable at compile/runtime)
-#define DEFAULT_AUTH_TOKEN              "CG-OP-LOCAL-2026"
-#define MAX_CMD_LINE_LEN                512
+// Provision real credentials in secrets.h (gitignored).
+#ifndef CONVEYORGUARD_AUTH_TOKEN
+  #define CONVEYORGUARD_AUTH_TOKEN      "CHANGE_ME_OP_TOKEN"
+#endif
+#ifndef CONVEYORGUARD_HMAC_SECRET
+  #define CONVEYORGUARD_HMAC_SECRET     "CHANGE_ME_HMAC_SECRET"
+#endif
+
+#define DEFAULT_AUTH_TOKEN              CONVEYORGUARD_AUTH_TOKEN
+#define DEFAULT_HMAC_SECRET             CONVEYORGUARD_HMAC_SECRET
+#define MAX_CMD_LINE_LEN                768
+#define CMD_REPLAY_CACHE_SIZE           16
 
 #endif // CONVEYORGUARD_CONFIG_H

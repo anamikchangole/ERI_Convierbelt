@@ -142,7 +142,7 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
           {/* Card 2: Vibration & Shake */}
           <div className="bento-card p-5 flex flex-col justify-between min-h-[156px]">
             <div className="flex items-center justify-between">
-              <span className="text-xs font-medium text-slate-500 dark:text-zinc-400">Vibration (MPU6050)</span>
+              <span className="text-xs font-medium text-slate-500 dark:text-zinc-400">Vibration (MPU6500 · {t?.mpu_who_am_i || '0x68'})</span>
               <button onClick={() => onNavigate('live')} className="circle-arrow-light" title="See Vibration Graph">
                 <ArrowUpRight className="w-3.5 h-3.5" />
               </button>
@@ -184,8 +184,10 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
               </div>
               <div className="text-[11px] text-slate-400 dark:text-zinc-500 mt-2">
                 {hasTelemetry
-                  ? 'DS18B20 motor housing probe'
-                  : 'Shows if the motor housing is overheating.'}
+                  ? t!.temperature_1 != null && t!.temperature_2 != null
+                    ? `T1 ${t!.temperature_1.toFixed(1)}°C · T2 ${t!.temperature_2.toFixed(1)}°C · Δ${(t!.temperature_difference ?? Math.abs(t!.temperature_1 - t!.temperature_2)).toFixed(1)}°C`
+                    : `DS18B20 probe (${t!.temperature_1_status || 'ACTIVE'})`
+                  : 'Dual DS18B20 motor housing probes.'}
               </div>
             </div>
           </div>

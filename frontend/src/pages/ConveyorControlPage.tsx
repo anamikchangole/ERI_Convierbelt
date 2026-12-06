@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Play, RefreshCw, RotateCcw, Square, Unplug, Usb } from 'lucide-react';
+import { Play, RefreshCw, RotateCcw, ShieldAlert, ShieldCheck, Square, Unplug, Usb } from 'lucide-react';
 import { SectionGuide } from '../components/SectionGuide';
 import { api } from '../services/api';
 import { LiveState } from '../types/conveyor';
@@ -37,8 +37,26 @@ export const ConveyorControlPage: React.FC<ConveyorControlPageProps> = ({
 
   const hwConnected = liveState?.hardware_connection?.connected || false;
   const faultLatched = liveState?.telemetry?.fault_latched || false;
+  const hwArmed = Boolean(liveState?.hardware_armed ?? liveState?.telemetry?.armed);
+  const sysState = liveState?.system_state || liveState?.telemetry?.system_state || (hwConnected ? 'STOPPED' : 'DISCONNECTED');
+  const stopConf = liveState?.stop_confirmation;
   const mode = simActive ? 'SIMULATION' : 'HARDWARE';
   const canStart = (simActive || hwConnected) && !faultLatched;
+
+  const handleArmToggle = async () => {
+    try {
+      const res = await api.armHardware(!hwArmed);
+      setAckBanner({
+        status: res.status || (res.accepted ? 'OK' : 'REJECTED'),
+        detail: res.detail || (!hwArmed ? 'Hardware armed.' : 'Hardware disarmed.'),
+        cmd_id: res.cmd_id,
+      });
+      loadPortsAndLogs();
+      onRefresh();
+    } catch (e: any) {
+      setAckBanner({ status: 'ERROR', detail: e.message });
+    }
+  };
 
   const execCommand = async (cmd: string, rpm?: number) => {
     try {
@@ -120,13 +138,37 @@ export const ConveyorControlPage: React.FC<ConveyorControlPageProps> = ({
             )}
           </div>
 
-          <div className="p-3 bg-slate-50 dark:bg-zinc-900 border border-slate-200/80 dark:border-zinc-800 rounded-lg text-xs flex items-center justify-between">
-            <span className="text-slate-500 dark:text-zinc-400 font-medium">Hardware Link</span>
-            <span className={hwConnected ? 'pill-green' : 'pill-slate'}>
-              {hwConnected
-                ? `Connected: ${liveState?.hardware_connection?.port}`
-                : 'Not Connected'}
-            </span>
+          <div className="p-3 bg-slate-50 dark:bg-zinc-900 border border-slate-200/80 dark:border-zinc-800 rounded-lg text-xs space-y-2">
+            <div className="flex items-center justify-between">
+              <span className="text-slate-500 dark:text-zinc-400 font-medium">Hardware Link &amp; State</span>
+              <div className="flex items-center gap-1.5">
+                <span className={hwConnected ? 'pill-green' : 'pill-slate'}>
+                  {hwConnected
+                    ? `Connected: ${liveState?.hardware_connection?.port}`
+                    : 'Not Connected'}
+                </span>
+                <span className={faultLatched ? 'pill-red' : 'pill-indigo'}>{sysState}</span>
+              </div>
+            </div>
+            <div className="flex items-center justify-between pt-1 border-t border-slate-200/60 dark:border-zinc-800">
+              <span className="text-slate-500 dark:text-zinc-400">
+                Stop Command vs Confirmed:{' '}
+                <strong className="font-mono text-slate-700 dark:text-zinc-200">
+                  {stopConf?.stop_command_issued ? 'Sent' : 'None'} /{' '}
+                  {stopConf?.physical_stop_confirmed ? 'Confirmed 0 RPM' : 'Moving'}
+                </strong>
+              </span>
+              {!simActive && (
+                <button
+                  disabled={!hwConnected}
+                  onClick={handleArmToggle}
+                  className="px-2.5 py-1 rounded-md border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 font-semibold inline-flex items-center gap-1 disabled:opacity-40"
+                >
+                  {hwArmed ? <ShieldAlert className="w-3 h-3 text-amber-600" /> : <ShieldCheck className="w-3 h-3 text-emerald-600" />}
+                  {hwArmed ? 'Disarm' : 'Arm HW'}
+                </button>
+              )}
+            </div>
           </div>
         </div>
 

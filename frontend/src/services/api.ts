@@ -113,6 +113,11 @@ export const api = {
     }),
   disconnectSerial: () =>
     request<any>('/hardware/disconnect', { method: 'POST' }),
+  armHardware: (armed: boolean) =>
+    request<any>('/hardware/arm', {
+      method: 'POST',
+      body: JSON.stringify({ armed }),
+    }),
 
   sendCommand: (payload: {
     cmd: string;
@@ -181,16 +186,32 @@ export const api = {
     }),
 
   getSimStatus: () => request<any>('/simulation/status'),
-  startSim: (scenario: string, subtype: string, params: Record<string, any>) =>
+  startSim: (
+    scenario: string,
+    subtype: string,
+    params: Record<string, any>,
+    options?: { mode?: 'SIMULATION' | 'HARDWARE_DEMO'; arm_hardware?: boolean; scenario_run_id?: string }
+  ) =>
     request<any>('/simulation/start', {
       method: 'POST',
-      body: JSON.stringify({ scenario, subtype, params }),
+      body: JSON.stringify({
+        scenario,
+        subtype,
+        params,
+        mode: options?.mode || 'SIMULATION',
+        arm_hardware: options?.arm_hardware ?? false,
+        scenario_run_id: options?.scenario_run_id,
+      }),
     }),
-  updateSim: (scenario: string, subtype: string, params: Record<string, any>) =>
+  updateSim: (scenario: string, subtype: string, params: Record<string, any>, mode: 'SIMULATION' | 'HARDWARE_DEMO' = 'SIMULATION') =>
     request<any>('/simulation/update', {
       method: 'POST',
-      body: JSON.stringify({ scenario, subtype, params }),
+      body: JSON.stringify({ scenario, subtype, params, mode }),
     }),
-  stopSim: () => request<any>('/simulation/stop', { method: 'POST' }),
+  stopSim: (mode?: 'SIMULATION' | 'HARDWARE_DEMO') =>
+    request<any>('/simulation/stop', {
+      method: 'POST',
+      body: mode ? JSON.stringify({ mode }) : undefined,
+    }),
   stepSim: () => request<any>('/simulation/step', { method: 'POST' }),
 };

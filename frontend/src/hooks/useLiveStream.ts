@@ -1,12 +1,13 @@
 import { useEffect, useRef, useState } from 'react';
 import { api, getLiveWsUrl } from '../services/api';
-import { ChartPoint, LiveState } from '../types/conveyor';
+import { ChartPoint, HardwareDemoStatus, LiveState } from '../types/conveyor';
 
 export function useLiveStream(maxBuffer = 180) {
   const [liveState, setLiveState] = useState<LiveState | null>(null);
   const [history, setHistory] = useState<ChartPoint[]>([]);
   const [wsConnected, setWsConnected] = useState(false);
   const [simStatus, setSimStatus] = useState<any>(null);
+  const [hardwareDemo, setHardwareDemo] = useState<HardwareDemoStatus | null>(null);
   const [mlMetadata, setMlMetadata] = useState<any>(null);
   const [counts, setCounts] = useState<any>({});
   const wsRef = useRef<WebSocket | null>(null);
@@ -28,6 +29,8 @@ export function useLiveStream(maxBuffer = 180) {
     commanded_rpm: r.commanded_rpm ?? 0,
     actual_rpm: r.actual_rpm ?? 0,
     temperature: r.temperature ?? 0,
+    temperature_1: r.temperature_1 ?? null,
+    temperature_2: r.temperature_2 ?? null,
     vibration_rms: r.vibration_rms ?? 0,
     acceleration_x: r.acceleration_x ?? 0,
     acceleration_y: r.acceleration_y ?? 0,
@@ -60,6 +63,8 @@ export function useLiveStream(maxBuffer = 180) {
       commanded_rpm: t.commanded_rpm ?? 0,
       actual_rpm: t.actual_rpm ?? 0,
       temperature: t.temperature ?? 0,
+      temperature_1: t.temperature_1 ?? null,
+      temperature_2: t.temperature_2 ?? null,
       vibration_rms: t.vibration_rms ?? 0,
       acceleration_x: t.acceleration_x ?? 0,
       acceleration_y: t.acceleration_y ?? 0,
@@ -92,6 +97,7 @@ export function useLiveStream(maxBuffer = 180) {
         setHistory([]);
       }
       if (res.simulation) setSimStatus(res.simulation);
+      if (res.hardware_demo) setHardwareDemo(res.hardware_demo);
       if (res.ml_metadata) setMlMetadata(res.ml_metadata);
       if (res.counts) setCounts(res.counts);
     } catch {
@@ -138,6 +144,7 @@ export function useLiveStream(maxBuffer = 180) {
             return;
           }
           setLiveState(data as LiveState);
+          if (data?.hardware_demo) setHardwareDemo(data.hardware_demo as HardwareDemoStatus);
           appendPoint(data as LiveState);
         } catch {
           // ignore
@@ -173,6 +180,7 @@ export function useLiveStream(maxBuffer = 180) {
     history,
     wsConnected,
     simStatus,
+    hardwareDemo,
     mlMetadata,
     counts,
     refreshState,

@@ -19,7 +19,7 @@ class SensorDiagnostic:
 
 
 class SensorHealthMonitor:
-    """Monitors individual hardware sensors (MPU6050, DS18B20, A3144)
+    """Monitors individual hardware sensors (MPU6500/MPU6050, dual DS18B20, A3144)
     and supports extensible redundant sensor configurations.
     """
 
@@ -28,12 +28,16 @@ class SensorHealthMonitor:
         self.history_len = 25
         self._buffers: Dict[str, Deque[float]] = {
             "temperature": deque(maxlen=self.history_len),
+            "temperature_1": deque(maxlen=self.history_len),
+            "temperature_2": deque(maxlen=self.history_len),
             "vibration_rms": deque(maxlen=self.history_len),
             "actual_rpm": deque(maxlen=self.history_len),
         }
         self._last_valid: Dict[str, Optional[float]] = {
             "MPU6050": None,
             "DS18B20": None,
+            "DS18B20_1": None,
+            "DS18B20_2": None,
             "A3144": None,
         }
 
@@ -73,19 +77,62 @@ class SensorHealthMonitor:
 
         diagnostics: List[SensorDiagnostic] = []
 
-        # 1. MPU6050 (Vibration / 3-axis Acceleration)
+        # 1. MPU6500 / MPU6050 (Vibration / 3-axis Acceleration)
+        mpu_fw = reported_health.get("MPU6500") or reported_health.get("MPU6050", "HEALTHY")
+        mpu_label = "MPU6500" if str(telemetry.get("mpu_who_am_i", "")).lower() == "0x70" else "MPU6050"
         mpu_diag = self._check_mpu6050(
-            reported_health.get("MPU6050", "HEALTHY"),
-            vib, ax, ay, az, motor_status, mpu_redundant
+            mpu_fw,
+            vib, ax, ay, az, motor_status, mpu_redundant, sensor_label=mpu_label
         )
         diagnostics.append(mpu_diag)
 
-        # 2. DS18B20 (Temperature)
-        ds_diag = self._check_ds18b20(
-            reported_health.get("DS18B20", "HEALTHY"),
-            temp, motor_status, ds_redundant
+        # 2. DS18B20 Temperature Sensors (dual ROM-addressed sensors 1 & 2, or legacy single)
+        has_dual = (
+            "temperature_1" in telemetry
+            or "temperature_2" in telemetry
+            or "temperature_1_status" in telemetry
+            or "temperature_2_status" in telemetry
         )
-        diagnostics.append(ds_diag)
+        if has_dual:
+            t1 = telemetry.get("temperature_1")
+            t2 = telemetry.get("temperature_2")
+            s1_fw = str(telemetry.get("temperature_1_status") or reported_health.get("DS18B20_1") or reported_health.get("DS18B20", "HEALTHY"))
+            s2_fw = str(telemetry.get("temperature_2_status") or reported_health.get("DS18B20_2") or reported_health.get("DS18B20", "HEALTHY"))
+            d1 = self._check_ds18b20_probe(
+                s1_fw, t1, motor_status, probe_idx=1, rom_hex=str(telemetry.get("ds18b20_1_rom") or "")
+            )
+            diagnostics.append(d1)
+            if ds_redundant or t2 is not None or s2_fw not in ("UNAVAILABLE", "NOT_FOUND"):
+                d2 = self._check_ds18b20_probe(
+                    s2_fw, t2, motor_status, probe_idx=2, rom_hex=str(telemetry.get("ds18b20_2_rom") or "")
+                )
+                # Never claim a mismatch alone proves which of two healthy sensors is wrong
+                if d1.status == "HEALTHY" and d2.status == "HEALTHY" and self._is_finite(t1) and self._is_finite(t2):
+                    diff = abs(float(t1) - float(t2))
+                    if diff > 8.0:
+                        d2 = SensorDiagnostic(
+                            sensor_uid=d2.sensor_uid,
+                            sensor_type=d2.sensor_type,
+                            parameter=d2.parameter,
+                            status="SUSPECTED",
+                            fault_subtype="TEMPERATURE_MISMATCH",
+                            current_value=float(t2),
+                            last_valid_reading=d2.last_valid_reading,
+                            diagnostic_evidence=(
+                                f"DS18B20_1={float(t1):.2f}°C vs DS18B20_2={float(t2):.2f}°C (Δ={diff:.2f}°C > 8.0°C)."
+                            ),
+                            conclusive_distinction=False,
+                            distinction_note=(
+                                "Temperature mismatch between two valid DS18B20 probes alone does not prove which sensor is defective; inspect probe mounting and thermal contact."
+                            ),
+                        )
+                diagnostics.append(d2)
+        else:
+            ds_diag = self._check_ds18b20(
+                reported_health.get("DS18B20", "HEALTHY"),
+                temp, motor_status, ds_redundant
+            )
+            diagnostics.append(ds_diag)
 
         # 3. A3144 (Hall Effect RPM)
         hall_diag = self._check_hall(
@@ -94,8 +141,8 @@ class SensorHealthMonitor:
         )
         diagnostics.append(hall_diag)
 
-        # Optional future redundant sensors if configured
-        if ds_redundant and "temperature_2" in telemetry:
+        # Optional future redundant sensors if configured and not already in dual mode
+        if ds_redundant and "temperature_2" in telemetry and not has_dual:
             t2 = telemetry.get("temperature_2")
             diagnostics.append(
                 SensorDiagnostic(
@@ -146,21 +193,22 @@ class SensorHealthMonitor:
         az: Any,
         motor_status: str,
         has_redundant: bool,
+        sensor_label: str = "MPU6050",
     ) -> SensorDiagnostic:
-        uid = f"{self.device_id}:MPU6050:0x68"
+        uid = f"{self.device_id}:{sensor_label}:0x68"
         if fw_status in ("DISCONNECTED", "INIT_FAILED", "COMM_FAILURE"):
             return SensorDiagnostic(
-                sensor_uid=uid, sensor_type="MPU6050", parameter="Vibration / Acceleration",
+                sensor_uid=uid, sensor_type=sensor_label, parameter="Vibration / Acceleration",
                 status="FAULT", fault_subtype=f"SENSOR_{fw_status}",
                 current_value=None, last_valid_reading=self._last_valid["MPU6050"],
-                diagnostic_evidence=f"ESP32 firmware reported MPU6050 failure ({fw_status}) at address 0x68",
+                diagnostic_evidence=f"ESP32 firmware reported {sensor_label} failure ({fw_status}) at address 0x68",
                 conclusive_distinction=True,
                 distinction_note="I2C bus/WHO_AM_I failure conclusively confirms accelerometer fault.",
             )
 
         if not (self._is_finite(vib) and self._is_finite(ax) and self._is_finite(ay) and self._is_finite(az)):
             return SensorDiagnostic(
-                sensor_uid=uid, sensor_type="MPU6050", parameter="Vibration / Acceleration",
+                sensor_uid=uid, sensor_type=sensor_label, parameter="Vibration / Acceleration",
                 status="FAULT", fault_subtype="INVALID_READING",
                 current_value=None, last_valid_reading=self._last_valid["MPU6050"],
                 diagnostic_evidence="NaN or non-finite accelerometer vector received",
@@ -171,7 +219,7 @@ class SensorHealthMonitor:
         v_rms, fx, fy, fz = float(vib), float(ax), float(ay), float(az)
         if abs(fx) < 1e-4 and abs(fy) < 1e-4 and abs(fz) < 1e-4:
             return SensorDiagnostic(
-                sensor_uid=uid, sensor_type="MPU6050", parameter="Vibration / Acceleration",
+                sensor_uid=uid, sensor_type=sensor_label, parameter="Vibration / Acceleration",
                 status="FAULT", fault_subtype="INVALID_ZERO_VECTOR",
                 current_value=v_rms, last_valid_reading=self._last_valid["MPU6050"],
                 diagnostic_evidence="All 3 accelerometer axes read 0.000 m/s^2 (gravity vector missing)",
@@ -181,7 +229,7 @@ class SensorHealthMonitor:
 
         if v_rms < 0 or v_rms > 25.0:
             return SensorDiagnostic(
-                sensor_uid=uid, sensor_type="MPU6050", parameter="Vibration RMS",
+                sensor_uid=uid, sensor_type=sensor_label, parameter="Vibration RMS",
                 status="FAULT", fault_subtype="OUT_OF_RANGE",
                 current_value=v_rms, last_valid_reading=self._last_valid["MPU6050"],
                 diagnostic_evidence=f"Vibration RMS {v_rms:.3f} m/s^2 outside plausible physical envelope [0, 25]",
@@ -194,7 +242,7 @@ class SensorHealthMonitor:
             recent = list(buf)[-15:]
             if max(recent) - min(recent) < 1e-6:
                 return SensorDiagnostic(
-                    sensor_uid=uid, sensor_type="MPU6050", parameter="Vibration RMS",
+                    sensor_uid=uid, sensor_type=sensor_label, parameter="Vibration RMS",
                     status="SUSPECTED", fault_subtype="STUCK_READING",
                     current_value=v_rms, last_valid_reading=self._last_valid["MPU6050"],
                     diagnostic_evidence=f"Vibration RMS frozen at {v_rms:.4f} while conveyor is running",
@@ -204,22 +252,90 @@ class SensorHealthMonitor:
 
         if motor_status == "STOPPED" and v_rms > 0.45:
             return SensorDiagnostic(
-                sensor_uid=uid, sensor_type="MPU6050", parameter="Vibration RMS",
+                sensor_uid=uid, sensor_type=sensor_label, parameter="Vibration RMS",
                 status="SUSPECTED", fault_subtype="EXCESSIVE_NOISE_OR_DRIFT",
                 current_value=v_rms, last_valid_reading=self._last_valid["MPU6050"],
                 diagnostic_evidence=f"High vibration RMS ({v_rms:.3f} m/s^2) reported while motor is stopped",
                 conclusive_distinction=has_redundant,
-                distinction_note="Single MPU6050 installed; cannot conclusively separate MEMS noise from external structural knock.",
+                distinction_note=f"Single {sensor_label} installed; cannot conclusively separate MEMS noise from external structural knock.",
             )
 
         buf.append(v_rms)
         self._last_valid["MPU6050"] = v_rms
         return SensorDiagnostic(
-            sensor_uid=uid, sensor_type="MPU6050", parameter="Vibration / Acceleration",
+            sensor_uid=uid, sensor_type=sensor_label, parameter="Vibration / Acceleration",
             status="HEALTHY", fault_subtype=None, current_value=v_rms,
             last_valid_reading=v_rms, diagnostic_evidence="Gravity vector present, dynamic RMS within valid envelope",
             conclusive_distinction=True,
             distinction_note="Normal operation.",
+        )
+
+    def _check_ds18b20_probe(
+        self,
+        fw_status: str,
+        temp: Any,
+        motor_status: str,
+        probe_idx: int,
+        rom_hex: str = "",
+    ) -> SensorDiagnostic:
+        sensor_key = f"DS18B20_{probe_idx}"
+        rom_suffix = f":{rom_hex[-6:]}" if rom_hex else f":0{probe_idx}"
+        uid = f"{self.device_id}:{sensor_key}:GPIO4{rom_suffix}"
+        param = f"Motor Temperature #{probe_idx}"
+        buf = self._buffers[f"temperature_{probe_idx}"]
+
+        if fw_status in ("DISCONNECTED", "INIT_FAILED", "COMM_FAILURE"):
+            return SensorDiagnostic(
+                sensor_uid=uid, sensor_type=sensor_key, parameter=param,
+                status="FAULT", fault_subtype=f"SENSOR_{fw_status}",
+                current_value=None, last_valid_reading=self._last_valid.get(sensor_key),
+                diagnostic_evidence=f"OneWire ROM probe #{probe_idx} ({rom_hex or 'unassigned'}) reported {fw_status} on GPIO4",
+                conclusive_distinction=True,
+                distinction_note=f"Unique 64-bit ROM probe #{probe_idx} missing on OneWire bus confirms probe/wiring failure.",
+            )
+
+        if not self._is_finite(temp):
+            return SensorDiagnostic(
+                sensor_uid=uid, sensor_type=sensor_key, parameter=param,
+                status="FAULT", fault_subtype="INVALID_READING",
+                current_value=None, last_valid_reading=self._last_valid.get(sensor_key),
+                diagnostic_evidence=f"Non-finite temperature reading received from DS18B20 #{probe_idx}",
+                conclusive_distinction=True,
+                distinction_note="Invalid float indicates bus/CRC error.",
+            )
+
+        t = float(temp)
+        if abs(t - 85.0) < 0.05 or t <= -55.0 or t > 125.0:
+            return SensorDiagnostic(
+                sensor_uid=uid, sensor_type=sensor_key, parameter=param,
+                status="FAULT", fault_subtype="INVALID_RESET_OR_OUT_OF_RANGE",
+                current_value=t, last_valid_reading=self._last_valid.get(sensor_key),
+                diagnostic_evidence=f"DS18B20 #{probe_idx} reported {t:.2f}°C (85°C power-on reset error or out-of-range [-55, 125]°C)",
+                conclusive_distinction=True,
+                distinction_note="85.0°C / -127°C / out-of-range values conclusively indicate DS18B20 fault.",
+            )
+
+        if len(buf) >= 3:
+            delta = abs(t - buf[-1])
+            if delta > 7.5:
+                return SensorDiagnostic(
+                    sensor_uid=uid, sensor_type=sensor_key, parameter=param,
+                    status="SUSPECTED", fault_subtype="SUDDEN_SPIKE",
+                    current_value=t, last_valid_reading=self._last_valid.get(sensor_key),
+                    diagnostic_evidence=f"DS18B20 #{probe_idx} jumped {delta:.2f}°C in single interval ({buf[-1]:.1f}°C -> {t:.1f}°C)",
+                    conclusive_distinction=True,
+                    distinction_note="Motor thermal mass cannot jump >7.5°C in <1s; indicates OneWire glitch or FDI.",
+                )
+
+        buf.append(t)
+        self._last_valid[sensor_key] = t
+        return SensorDiagnostic(
+            sensor_uid=uid, sensor_type=sensor_key, parameter=param,
+            status="HEALTHY", fault_subtype=None, current_value=t,
+            last_valid_reading=t,
+            diagnostic_evidence=f"OneWire ROM {rom_hex or f'#{probe_idx}'} CRC valid",
+            conclusive_distinction=True,
+            distinction_note="Dual-probe OneWire telemetry nominal.",
         )
 
     def _check_ds18b20(

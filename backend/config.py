@@ -45,12 +45,18 @@ class Settings(BaseSettings):
     ]
 
     # Cybersecurity & Auth
-    command_hmac_secret: str = "conveyorguard-local-dev-hmac-key-change-in-prod"
-    operator_session_token: str = "CG-OP-LOCAL-2026"
+    command_hmac_secret: str = "CHANGE_ME_COMMAND_HMAC_SECRET"
+    operator_session_token: str = "CHANGE_ME_OPERATOR_SESSION_TOKEN"
     auth_username: str = "admin"
-    auth_password: str = "ConveyorGuard@2026"
+    auth_password: str = "CHANGE_ME_OPERATOR_PASSWORD"
     auth_token_ttl_hours: int = 24
     auth_enforce_api: bool = False
+    cors_allowed_origins: List[str] = [
+        "http://127.0.0.1:5173",
+        "http://localhost:5173",
+        "https://ericonvierbelt-frontend.vercel.app",
+        "https://eri-convierbelt-frontend.vercel.app",
+    ]
     max_command_rate_per_sec: float = 5.0
     max_telemetry_rate_hz: float = 20.0
 
@@ -69,6 +75,8 @@ class Settings(BaseSettings):
     min_safe_rpm: float = 20.0
     max_safe_temp_c: float = 65.0
     max_safe_vibration_rms: float = 1.8
+    buzzer_active_high: bool = True
+    demo_duration_ms: int = 4000
 
     # Directories
     datasets_dir: Path = BASE_DIR / "datasets"

@@ -19,8 +19,9 @@ from backend.cybersecurity.auth import (
     verify_access_token,
 )
 from backend.database.models import Incident, coerce_utc, utcnow
-from backend.database.session import get_database, get_db
+from backend.database.session import db_session, get_database, get_db
 from backend.diagnostics.safety_engine import SafetyEngine
+from backend.hardware.hardware_demo import HardwareDemoCoordinator
 from backend.hardware.motor_controller import MotorController
 from backend.hardware.mqtt_transport import MqttTlsTransport
 from backend.hardware.serial_manager import SerialManager
@@ -39,6 +40,11 @@ class LoginRequest(BaseModel):
 class ConnectRequest(BaseModel):
     port: Optional[str] = "AUTO"
     baud_rate: int = 115200
+
+
+class HardwareArmRequest(BaseModel):
+    armed: bool = True
+    auth_token: Optional[str] = None
 
 
 class MotorCommandRequest(BaseModel):
@@ -60,6 +66,10 @@ class SimulationRequest(BaseModel):
     scenario: Optional[str] = None
     subtype: Optional[str] = None
     params: Optional[Dict[str, Any]] = None
+    mode: str = "SIMULATION"  # SIMULATION | HARDWARE_DEMO
+    arm_hardware: bool = False
+    scenario_run_id: Optional[str] = None
+    auth_token: Optional[str] = None
 
 
 class CalibrationUpdateRequest(BaseModel):
@@ -69,6 +79,7 @@ class CalibrationUpdateRequest(BaseModel):
     max_safe_temp_c: float = Field(gt=25.0, le=120.0)
     max_safe_vibration_rms: float = Field(gt=0.1, le=20.0)
     heartbeat_timeout_sec: float = Field(ge=1.0, le=60.0)
+    buzzer_active_high: Optional[bool] = None
     redundant_sensors_json: Dict[str, Any] = Field(default_factory=dict)
 
 
@@ -84,14 +95,27 @@ class TelemetryIngestRequest(BaseModel):
     sequence: int = 0
     commanded_rpm: float = 0.0
     actual_rpm: float = 0.0
-    temperature: float = 28.0
+    temperature: Optional[float] = None
+    temperature_1: Optional[float] = None
+    temperature_2: Optional[float] = None
+    temperature_difference: Optional[float] = None
+    temperature_1_status: Optional[str] = None
+    temperature_2_status: Optional[str] = None
+    motor_current: Optional[float] = None
+    motor_voltage: Optional[float] = None
+    motor_power: Optional[float] = None
+    mpu_who_am_i: Optional[str] = None
     vibration_rms: float = 0.0
     acceleration_x: float = 0.0
     acceleration_y: float = 0.0
     acceleration_z: float = 9.81
     pwm_duty: int = 0
     motor_status: Optional[str] = None
+    system_state: Optional[str] = None
+    armed: Optional[bool] = None
     fault_latched: bool = False
+    genuine_fault_active: bool = False
+    fault_reason: Optional[str] = None
     sensor_health: Optional[Dict[str, str]] = None
     heartbeat_age_ms: int = 200
     auth_token: Optional[str] = None
@@ -133,9 +157,15 @@ class RuntimeContainer:
 
     def __init__(self):
         self.ws_hub = WebSocketHub()
-        self.serial_manager = SerialManager(on_telemetry=self._handle_hardware_telemetry)
+        self.serial_manager = SerialManager(
+            on_telemetry=self._handle_hardware_telemetry,
+            on_boot=self._handle_esp32_boot,
+        )
         self.motor_controller = MotorController(self.serial_manager)
         self.safety_engine = SafetyEngine(self.motor_controller)
+        self.hardware_demo = HardwareDemoCoordinator(
+            self.motor_controller, self.safety_engine.ids_monitor
+        )
         self.simulator = SimulationEngine(on_telemetry=self._handle_sim_telemetry)
         self.mqtt_transport = MqttTlsTransport(on_telemetry=self._handle_hardware_telemetry)
         self._cmd_seq_counter = 0
@@ -144,9 +174,41 @@ class RuntimeContainer:
         self._cmd_seq_counter += 1
         return self._cmd_seq_counter
 
+    def _handle_esp32_boot(self, boot_packet: Dict[str, Any]) -> None:
+        self.motor_controller.update_observed_state(
+            fault_latched=bool(boot_packet.get("fault_latched", False)),
+            actual_rpm=0.0,
+            motor_status="STOPPED",
+            system_state=str(boot_packet.get("system_state") or "STOPPED"),
+            hardware_armed=bool(boot_packet.get("armed", False)),
+        )
+        try:
+            with db_session() as db:
+                self.hardware_demo.on_esp32_boot(db=db)
+        except Exception:
+            self.hardware_demo.on_esp32_boot(db=None)
+        if self.safety_engine.latest_state:
+            self.safety_engine.latest_state["system_state"] = str(boot_packet.get("system_state") or "STOPPED")
+            self.safety_engine.latest_state["hardware_armed"] = bool(boot_packet.get("armed", False))
+            self.safety_engine.latest_state["hardware_demo"] = self.hardware_demo.get_status()
+            self.ws_hub.broadcast_threadsafe(self.safety_engine.latest_state)
+
     def _handle_hardware_telemetry(self, telemetry: Dict[str, Any]) -> None:
-        # Hardware telemetry always enters as HARDWARE mode; ignore if user is strictly running simulation preview
-        state = self.safety_engine.process_telemetry(telemetry, source_mode="HARDWARE")
+        # Hardware telemetry always enters as HARDWARE mode
+        try:
+            with db_session() as db:
+                self.hardware_demo.on_hardware_telemetry(telemetry, db=db)
+        except Exception:
+            self.hardware_demo.on_hardware_telemetry(telemetry, db=None)
+        demo_ctx = self.hardware_demo.get_runtime_context()
+        state = self.safety_engine.process_telemetry(
+            telemetry, source_mode="HARDWARE", hardware_demo_ctx=demo_ctx
+        )
+        active_inc = state.get("active_incident")
+        if active_inc and demo_ctx:
+            self.hardware_demo.register_incident(active_inc["incident_id"], demo_ctx.get("scenario_run_id"))
+        state["hardware_demo"] = self.hardware_demo.get_status()
+        state["command_acknowledgement"] = self.hardware_demo.last_ack or self.serial_manager.last_ack
         self.ws_hub.broadcast_threadsafe(state)
 
     def _handle_sim_telemetry(self, telemetry: Dict[str, Any], cyber_trigger: Optional[str]) -> None:
@@ -231,11 +293,18 @@ def health_check(db: Database = Depends(get_db)):
 @router.get("/state")
 def get_live_state(db: Database = Depends(get_db)):
     state = dict(runtime.safety_engine.sync_from_db(db) or {})
+    hw_demo_status = runtime.hardware_demo.get_status()
+    last_ack = runtime.hardware_demo.last_ack or runtime.serial_manager.last_ack
+    if state:
+        state["hardware_demo"] = hw_demo_status
+        state["command_acknowledgement"] = last_ack
     total_incidents = db["incidents"].count_documents({})
     open_incidents = db["incidents"].count_documents({"resolution_status": "OPEN"})
     return {
         "live": state,
         "hardware": runtime.serial_manager.get_status(),
+        "hardware_demo": hw_demo_status,
+        "command_acknowledgement": last_ack,
         "simulation": runtime.simulator.get_status(),
         "ml_metadata": runtime.safety_engine.ml_predictor.metadata,
         "counts": {
@@ -268,6 +337,38 @@ def connect_serial(req: ConnectRequest):
 def disconnect_serial():
     runtime.serial_manager.disconnect()
     return {"connected": False, "status": runtime.serial_manager.get_status()}
+
+
+@router.post("/hardware/arm")
+def arm_hardware(req: HardwareArmRequest, db: Database = Depends(get_db)):
+    token = req.auth_token or settings.operator_session_token
+    res = runtime.hardware_demo.arm_hardware(
+        armed=req.armed,
+        latest_state=runtime.safety_engine.latest_state or None,
+        auth_token=token,
+    )
+    db["command_logs"].insert_one(
+        {
+            "cmd_id": res.get("cmd_id") or f"CMD-{uuid.uuid4().hex[:10].upper()}",
+            "device_id": settings.device_id,
+            "session_id": "UI-OPERATOR-01",
+            "sequence": runtime.next_seq(),
+            "command": "ARM_HARDWARE",
+            "params_json": {"armed": req.armed},
+            "source_mode": "HARDWARE",
+            "auth_verified": True,
+            "ack_status": res.get("status", "UNKNOWN"),
+            "ack_detail": res.get("detail", ""),
+            "latency_ms": res.get("latency_ms", 0.0),
+            "timestamp": utcnow(),
+        }
+    )
+    if runtime.safety_engine.latest_state:
+        runtime.safety_engine.latest_state["hardware_armed"] = runtime.motor_controller.last_known_armed
+        runtime.safety_engine.latest_state["command_acknowledgement"] = res
+        runtime.safety_engine.latest_state["hardware_demo"] = runtime.hardware_demo.get_status()
+        runtime.ws_hub.broadcast_threadsafe(runtime.safety_engine.latest_state)
+    return {**res, "hardware_demo": runtime.hardware_demo.get_status()}
 
 
 # --- Motor Control & Cybersecurity Verification ---
@@ -335,7 +436,7 @@ def send_motor_command(req: MotorCommandRequest, db: Database = Depends(get_db))
         }
 
     # Strict separation: Simulation mode never issues physical motor commands
-    if req.mode == "SIMULATION" or runtime.simulator.active:
+    if req.mode == "SIMULATION":
         if req.cmd == "START_MOTOR":
             sim_res = runtime.simulator.start_motor(target_rpm=req.target_rpm or 100.0)
         elif req.cmd == "STOP_MOTOR":
@@ -366,6 +467,14 @@ def send_motor_command(req: MotorCommandRequest, db: Database = Depends(get_db))
             }
         )
         return {"cmd_id": cmd_id, "mode": "SIMULATION", **sim_res}
+
+    if runtime.simulator.active and req.mode != "SIMULATION":
+        return {
+            "accepted": False,
+            "cmd_id": cmd_id,
+            "status": "REJECTED",
+            "detail": "Software simulation is active. Stop Simulation before issuing physical hardware commands.",
+        }
 
     # Physical hardware dispatch
     cal = db["calibration_settings"].find_one({"device_id": settings.device_id})
@@ -409,24 +518,70 @@ def ingest_telemetry(req: TelemetryIngestRequest):
         raise HTTPException(status_code=401, detail="Invalid session/device auth_token")
 
     motor_status = req.motor_status or ("RUNNING" if req.actual_rpm > 0.5 or req.commanded_rpm > 0.5 else "STOPPED")
+    t1 = req.temperature_1 if req.temperature_1 is not None else req.temperature
+    t2 = req.temperature_2
+    agg_temp = req.temperature
+    if agg_temp is None:
+        valid_temps = [v for v in (t1, t2) if v is not None]
+        agg_temp = round(sum(valid_temps) / len(valid_temps), 2) if valid_temps else 28.0
+    t_diff = req.temperature_difference
+    if t_diff is None and t1 is not None and t2 is not None:
+        t_diff = round(abs(t1 - t2), 2)
+
     payload: Dict[str, Any] = {
         "device_id": req.device_id,
         "sequence": req.sequence,
         "commanded_rpm": req.commanded_rpm,
         "actual_rpm": req.actual_rpm,
-        "temperature": req.temperature,
+        "temperature": agg_temp,
+        "temperature_1": t1,
+        "temperature_2": t2,
+        "temperature_difference": t_diff,
+        "temperature_1_status": req.temperature_1_status or ("HEALTHY" if t1 is not None else "UNAVAILABLE"),
+        "temperature_2_status": req.temperature_2_status or ("HEALTHY" if t2 is not None else "UNAVAILABLE"),
+        "motor_current": None if req.motor_current is None else req.motor_current,
+        "motor_voltage": None if req.motor_voltage is None else req.motor_voltage,
+        "motor_power": None if req.motor_power is None else req.motor_power,
+        "mpu_who_am_i": req.mpu_who_am_i or "0x70",
         "vibration_rms": req.vibration_rms,
         "acceleration_x": req.acceleration_x,
         "acceleration_y": req.acceleration_y,
         "acceleration_z": req.acceleration_z,
         "pwm_duty": req.pwm_duty,
         "motor_status": motor_status,
+        "system_state": req.system_state or ("RUNNING" if motor_status == "RUNNING" else "STOPPED"),
+        "armed": req.armed,
         "fault_latched": req.fault_latched,
+        "genuine_fault_active": req.genuine_fault_active,
+        "fault_reason": req.fault_reason,
         "sensor_health": req.sensor_health
-        or {"MPU6050": "HEALTHY", "DS18B20": "HEALTHY", "A3144": "HEALTHY"},
+        or {
+            "MPU6500": "HEALTHY",
+            "DS18B20_1": "HEALTHY" if t1 is not None else "UNAVAILABLE",
+            "DS18B20_2": "HEALTHY" if t2 is not None else "UNAVAILABLE",
+            "A3144": "HEALTHY",
+        },
         "heartbeat_age_ms": req.heartbeat_age_ms,
     }
-    state = runtime.safety_engine.process_telemetry(payload, source_mode=req.source_mode)
+    demo_ctx = None
+    if req.source_mode == "HARDWARE":
+        try:
+            with db_session() as db:
+                runtime.hardware_demo.on_hardware_telemetry(payload, db=db)
+        except Exception:
+            runtime.hardware_demo.on_hardware_telemetry(payload, db=None)
+        demo_ctx = runtime.hardware_demo.get_runtime_context()
+
+    state = runtime.safety_engine.process_telemetry(
+        payload, source_mode=req.source_mode, hardware_demo_ctx=demo_ctx
+    )
+    if demo_ctx and state.get("active_incident"):
+        runtime.hardware_demo.register_incident(
+            state["active_incident"]["incident_id"], demo_ctx.get("scenario_run_id")
+        )
+    if req.source_mode == "HARDWARE":
+        state["hardware_demo"] = runtime.hardware_demo.get_status()
+        state["command_acknowledgement"] = runtime.hardware_demo.last_ack or runtime.serial_manager.last_ack
     runtime.ws_hub.broadcast_threadsafe(state)
     return state
 
@@ -459,12 +614,22 @@ def get_telemetry_history(
                 "actual_rpm": act_rpm,
                 "rpm_deviation": float(r.get("rpm_deviation", round(cmd_rpm - act_rpm, 2)) or 0.0),
                 "temperature": float(r.get("temperature", 0.0) or 0.0),
+                "temperature_1": r.get("temperature_1"),
+                "temperature_2": r.get("temperature_2"),
+                "temperature_difference": r.get("temperature_difference"),
+                "temperature_1_status": r.get("temperature_1_status"),
+                "temperature_2_status": r.get("temperature_2_status"),
+                "motor_current": r.get("motor_current"),
+                "motor_voltage": r.get("motor_voltage"),
+                "motor_power": r.get("motor_power"),
                 "vibration_rms": float(r.get("vibration_rms", 0.0) or 0.0),
                 "acceleration_x": float(r.get("acceleration_x", 0.0) or 0.0),
                 "acceleration_y": float(r.get("acceleration_y", 0.0) or 0.0),
                 "acceleration_z": float(r.get("acceleration_z", 9.81) or 9.81),
                 "pwm_duty": int(r.get("pwm_duty", 0) or 0),
                 "motor_status": r.get("motor_status") or ("RUNNING" if act_rpm > 0.5 else "STOPPED"),
+                "system_state": r.get("system_state"),
+                "fault_latched": bool(r.get("fault_latched", False)),
                 "comm_latency_ms": float(r.get("comm_latency_ms", 0.0) or 0.0),
                 "human_label": r.get("human_label"),
             }
@@ -492,16 +657,20 @@ def export_telemetry_csv(
     writer.writerow([
         "id", "timestamp", "source_mode", "sequence", "commanded_rpm", "actual_rpm",
         "rpm_deviation",
-        "temperature", "vibration_rms", "acceleration_x", "acceleration_y", "acceleration_z",
-        "pwm_duty", "motor_status", "comm_latency_ms", "human_label",
+        "temperature", "temperature_1", "temperature_2", "temperature_difference",
+        "motor_current", "motor_voltage", "motor_power",
+        "vibration_rms", "acceleration_x", "acceleration_y", "acceleration_z",
+        "pwm_duty", "motor_status", "system_state", "comm_latency_ms", "human_label",
     ])
     for r in rows:
         ts = coerce_utc(r.get("timestamp")) or (r["_id"].generation_time if hasattr(r.get("_id"), "generation_time") else utcnow())
         writer.writerow([
             r.get("reading_id", 0), ts.isoformat(), r.get("source_mode", "HARDWARE"), r.get("sequence", 0), r.get("commanded_rpm", 0.0),
             r.get("actual_rpm", 0.0), r.get("rpm_deviation", 0.0),
-            r.get("temperature", 0.0), r.get("vibration_rms", 0.0), r.get("acceleration_x", 0.0), r.get("acceleration_y", 0.0), r.get("acceleration_z", 9.81),
-            r.get("pwm_duty", 0), r.get("motor_status", "STOPPED"), r.get("comm_latency_ms", 0.0), r.get("human_label") or "",
+            r.get("temperature", 0.0), r.get("temperature_1", ""), r.get("temperature_2", ""), r.get("temperature_difference", ""),
+            r.get("motor_current", ""), r.get("motor_voltage", ""), r.get("motor_power", ""),
+            r.get("vibration_rms", 0.0), r.get("acceleration_x", 0.0), r.get("acceleration_y", 0.0), r.get("acceleration_z", 9.81),
+            r.get("pwm_duty", 0), r.get("motor_status", "STOPPED"), r.get("system_state", ""), r.get("comm_latency_ms", 0.0), r.get("human_label") or "",
         ])
     buf.seek(0)
     return StreamingResponse(
@@ -589,6 +758,8 @@ def list_incidents(
                 "motor_stop_confirmed": i["motor_stop_confirmed"],
                 "recommended_action": i["recommended_action"],
                 "resolution_status": i["resolution_status"],
+                "scenario_run_id": i.get("scenario_run_id"),
+                "simulated_evidence": i.get("simulated_evidence_json"),
                 "ai_prediction": i.get("ai_prediction_json"),
                 "shap_explanation": i.get("shap_explanation_json"),
                 "deterministic_evidence": i.get("deterministic_evidence_json"),
@@ -631,6 +802,8 @@ def get_incident(incident_id: str, db: Database = Depends(get_db)):
         "recommended_action": i["recommended_action"],
         "resolution_status": i["resolution_status"],
         "resolution_notes": i.get("resolution_notes"),
+        "scenario_run_id": i.get("scenario_run_id"),
+        "simulated_evidence": i.get("simulated_evidence_json"),
     }
 
 
@@ -650,7 +823,36 @@ def resolve_incident(incident_id: str, req: IncidentResolveRequest, db: Database
         updates["is_active"] = False
         updates["resolved_at"] = utcnow()
     db["incidents"].update_one({"incident_id": incident_id}, {"$set": updates})
-    return {"incident_id": incident_id, "resolution_status": req.resolution_status, "is_active": new_active}
+
+    demo_recovery: Dict[str, Any] = {"handled": False, "recovered": False}
+    if req.resolution_status == "RESOLVED":
+        demo_recovery = runtime.hardware_demo.mark_incident_resolved(
+            incident_id=incident_id,
+            latest_state=runtime.safety_engine.latest_state or None,
+            db=db,
+        )
+        if demo_recovery.get("recovered") and runtime.safety_engine.latest_state:
+            st = runtime.safety_engine.latest_state
+            st["operational_state"] = "NORMAL"
+            st["system_state"] = "READY"
+            st["active_incident"] = None
+            st["scenario_active"] = False
+            st["scenario_name"] = None
+            st["simulated_evidence"] = None
+            st["indicators"] = {"green_run": False, "red_stop": True, "yellow_alert": False, "buzzer": False}
+            st["hardware_demo"] = runtime.hardware_demo.get_status()
+            st["command_acknowledgement"] = runtime.hardware_demo.last_ack
+            if isinstance(st.get("telemetry"), dict):
+                st["telemetry"]["fault_latched"] = False
+                st["telemetry"]["system_state"] = "READY"
+            runtime.ws_hub.broadcast_threadsafe(st)
+
+    return {
+        "incident_id": incident_id,
+        "resolution_status": req.resolution_status,
+        "is_active": new_active,
+        "hardware_demo_recovery": demo_recovery,
+    }
 
 
 @router.post("/reports/generate/{incident_id}")
@@ -797,6 +999,7 @@ def reset_all_readings(db: Database = Depends(get_db)):
     and reset in-memory diagnostic state back to zero.
     """
     runtime.simulator.stop()
+    runtime.hardware_demo._clear_state_to_idle()
     runtime.safety_engine.reset_runtime()
 
     for col_name in (
@@ -804,6 +1007,7 @@ def reset_all_readings(db: Database = Depends(get_db)):
         "ai_predictions",
         "reports",
         "incidents",
+        "scenario_runs",
         "security_events",
         "command_logs",
         "sensor_health",
@@ -835,12 +1039,14 @@ def get_calibration(db: Database = Depends(get_db)):
         "max_safe_temp_c": cal["max_safe_temp_c"],
         "max_safe_vibration_rms": cal["max_safe_vibration_rms"],
         "heartbeat_timeout_sec": cal["heartbeat_timeout_sec"],
+        "buzzer_active_high": cal.get("buzzer_active_high", settings.buzzer_active_high),
         "redundant_sensors_json": cal.get("redundant_sensors_json") or {},
     }
 
 
 @router.put("/calibration")
 def update_calibration(req: CalibrationUpdateRequest, db: Database = Depends(get_db)):
+    buzzer_high = req.buzzer_active_high if req.buzzer_active_high is not None else settings.buzzer_active_high
     db["calibration_settings"].update_one(
         {"device_id": settings.device_id},
         {
@@ -852,6 +1058,7 @@ def update_calibration(req: CalibrationUpdateRequest, db: Database = Depends(get
                 "max_safe_temp_c": req.max_safe_temp_c,
                 "max_safe_vibration_rms": req.max_safe_vibration_rms,
                 "heartbeat_timeout_sec": req.heartbeat_timeout_sec,
+                "buzzer_active_high": buzzer_high,
                 "redundant_sensors_json": req.redundant_sensors_json,
                 "updated_at": utcnow(),
             }
@@ -868,29 +1075,101 @@ def update_calibration(req: CalibrationUpdateRequest, db: Database = Depends(get
                 "limit_temp_c": req.max_safe_temp_c,
                 "limit_vib_rms": req.max_safe_vibration_rms,
                 "limit_max_rpm": req.max_safe_rpm,
+                "buzzer_active_high": 1 if buzzer_high else 0,
             },
         )
     return {"status": "updated", "hardware_sync": hw_sync}
 
 
-# --- Simulation Endpoints (Strictly Isolated) ---
+# --- Simulation & Hardware Demonstration Endpoints ---
 @router.get("/simulation/status")
 def simulation_status():
-    return runtime.simulator.get_status()
+    return {
+        **runtime.simulator.get_status(),
+        "hardware_demo": runtime.hardware_demo.get_status(),
+    }
 
 
 @router.post("/simulation/start")
-def simulation_start(req: SimulationRequest):
+def simulation_start(req: SimulationRequest, db: Database = Depends(get_db)):
+    mode = (req.mode or "SIMULATION").upper()
+    if mode == "HARDWARE_DEMO":
+        if runtime.simulator.active:
+            runtime.simulator.stop()
+        target_rpm = float((req.params or {}).get("commanded_rpm", 100.0))
+        res = runtime.hardware_demo.start_demo(
+            scenario=req.scenario or "NORMAL",
+            subtype=req.subtype or "normal_healthy",
+            target_rpm=target_rpm,
+            latest_state=runtime.safety_engine.latest_state or None,
+            db=db,
+            scenario_run_id=req.scenario_run_id,
+            arm_hardware=req.arm_hardware,
+            auth_token=req.auth_token,
+        )
+        if res.get("accepted") and runtime.safety_engine.latest_state and runtime.safety_engine.latest_state.get("telemetry"):
+            st = runtime.safety_engine.process_telemetry(
+                runtime.safety_engine.latest_state["telemetry"],
+                source_mode="HARDWARE",
+                hardware_demo_ctx=runtime.hardware_demo.get_runtime_context(),
+            )
+            if st.get("active_incident") and runtime.hardware_demo.scenario_run_id:
+                runtime.hardware_demo.register_incident(
+                    st["active_incident"]["incident_id"], runtime.hardware_demo.scenario_run_id
+                )
+            st["hardware_demo"] = runtime.hardware_demo.get_status()
+            st["command_acknowledgement"] = runtime.hardware_demo.last_ack
+            runtime.ws_hub.broadcast_threadsafe(st)
+        return res
+
+    if runtime.hardware_demo.mode == "HARDWARE_DEMO" and runtime.hardware_demo.active:
+        return {
+            "accepted": False,
+            "status": "REJECTED",
+            "detail": "Hardware Demo is currently active; stop/recover Hardware Demo before starting software simulation.",
+        }
     return runtime.simulator.start(scenario=req.scenario, subtype=req.subtype, params=req.params)
 
 
 @router.post("/simulation/update")
 def simulation_update(req: SimulationRequest):
+    mode = (req.mode or "SIMULATION").upper()
+    if mode == "HARDWARE_DEMO" or runtime.hardware_demo.mode == "HARDWARE_DEMO":
+        return {
+            "accepted": False,
+            "status": "REJECTED",
+            "detail": "Live scenario mutating is disabled during active HARDWARE_DEMO; stop & recover to run another scenario.",
+            "hardware_demo": runtime.hardware_demo.get_status(),
+        }
     return runtime.simulator.update_config(scenario=req.scenario, subtype=req.subtype, params=req.params)
 
 
 @router.post("/simulation/stop")
-def simulation_stop():
+def simulation_stop(req: Optional[SimulationRequest] = None, db: Database = Depends(get_db)):
+    req_mode = (req.mode if req and req.mode else "").upper()
+    if req_mode == "HARDWARE_DEMO" or (not req_mode and runtime.hardware_demo.mode == "HARDWARE_DEMO"):
+        res = runtime.hardware_demo.stop_demo(
+            latest_state=runtime.safety_engine.latest_state or None,
+            db=db,
+            auth_token=req.auth_token if req else None,
+        )
+        if runtime.safety_engine.latest_state:
+            st = runtime.safety_engine.latest_state
+            if res.get("recovered"):
+                st["operational_state"] = "NORMAL"
+                st["system_state"] = "READY"
+                st["active_incident"] = None
+                st["scenario_active"] = False
+                st["scenario_name"] = None
+                st["simulated_evidence"] = None
+                st["indicators"] = {"green_run": False, "red_stop": True, "yellow_alert": False, "buzzer": False}
+                if isinstance(st.get("telemetry"), dict):
+                    st["telemetry"]["fault_latched"] = False
+                    st["telemetry"]["system_state"] = "READY"
+            st["hardware_demo"] = runtime.hardware_demo.get_status()
+            st["command_acknowledgement"] = runtime.hardware_demo.last_ack
+            runtime.ws_hub.broadcast_threadsafe(st)
+        return res
     return runtime.simulator.stop()
 
 

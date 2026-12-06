@@ -173,10 +173,22 @@ export const IncidentHistoryPage: React.FC = () => {
 
               <div className="text-xs space-y-1.5 text-slate-600 dark:text-slate-300 bg-[#F8F9FD] dark:bg-zinc-900 p-3.5 border border-slate-200/70 dark:border-zinc-800 rounded-2xl">
                 <div><span className="text-slate-400">Part Involved:</span> <span className="font-semibold text-slate-800 dark:text-slate-100">{selected.affected_component}</span></div>
+                {selected.scenario_run_id && (
+                  <div><span className="text-slate-400">Scenario Run ID:</span> <span className="font-mono font-semibold text-slate-800 dark:text-slate-100">{selected.scenario_run_id}</span></div>
+                )}
                 <div><span className="text-slate-400">Auto-Safety Action:</span> <span className="font-semibold text-slate-800 dark:text-slate-100">{selected.protective_action}</span></div>
                 <div><span className="text-slate-400">Reaction Speed:</span> <span className="font-mono text-slate-800 dark:text-slate-100">{selected.detection_latency_ms} ms</span></div>
                 <div><span className="text-slate-400">Motor Stopped Safely:</span> <span className="font-semibold text-slate-800 dark:text-slate-100">{selected.motor_stop_confirmed ? 'Yes (0 RPM)' : 'No / Pending'}</span></div>
               </div>
+
+              {selected.simulated_evidence && (
+                <div className="text-xs bg-amber-50/70 dark:bg-amber-500/10 border border-amber-200/80 dark:border-amber-500/30 p-3 rounded-2xl text-amber-950 dark:text-amber-200">
+                  <div className="font-semibold mb-1">Separately Labelled Hardware Demo Evidence</div>
+                  <div className="font-mono text-[11px] break-all">
+                    {selected.simulated_evidence.note || JSON.stringify(selected.simulated_evidence)}
+                  </div>
+                </div>
+              )}
 
               <div className="text-xs text-slate-700 dark:text-slate-300 leading-relaxed">
                 <span className="font-semibold text-slate-900 dark:text-white">Why AI Flagged This: </span>

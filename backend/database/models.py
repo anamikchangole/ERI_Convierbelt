@@ -49,6 +49,8 @@ class Incident:
     resolution_status: str = "OPEN"
     resolved_at: Optional[datetime] = None
     resolution_notes: Optional[str] = None
+    scenario_run_id: Optional[str] = None
+    simulated_evidence_json: Optional[Dict[str, Any]] = None
 
     @classmethod
     def from_doc(cls, doc: Dict[str, Any]) -> "Incident":
@@ -80,6 +82,8 @@ class Incident:
             resolution_status=doc.get("resolution_status", "OPEN"),
             resolved_at=coerce_utc(doc.get("resolved_at")),
             resolution_notes=doc.get("resolution_notes"),
+            scenario_run_id=doc.get("scenario_run_id"),
+            simulated_evidence_json=doc.get("simulated_evidence_json"),
         )
 
 

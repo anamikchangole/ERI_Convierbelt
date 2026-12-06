@@ -165,7 +165,11 @@ class SimulationEngine:
             vib_mult = float(self.params.get("vibration_multiplier", 1.0))
             ambient = float(self.params.get("ambient_temp_c", 30.0))
 
-            sh = {"MPU6050": "HEALTHY", "DS18B20": "HEALTHY", "A3144": "HEALTHY"}
+            sh = {"MPU6500": "HEALTHY", "MPU6050": "HEALTHY", "DS18B20": "HEALTHY", "DS18B20_1": "HEALTHY", "DS18B20_2": "HEALTHY", "A3144": "HEALTHY"}
+            t1_status = "HEALTHY"
+            t2_status = "HEALTHY"
+            temp1_val = self._current_temp
+            temp2_val = self._current_temp + random.uniform(-0.25, 0.25)
             cyber_trigger: Optional[str] = None
             hb_age_ms = 220
 
@@ -221,9 +225,13 @@ class SimulationEngine:
                 elif self.scenario == "SENSOR_FAULT":
                     if self.subtype == "ds18b20_disconnected":
                         sh["DS18B20"] = "DISCONNECTED"
+                        sh["DS18B20_2"] = "DISCONNECTED"
+                        t2_status = "DISCONNECTED"
+                        temp2_val = 85.0
                         self._current_temp = 85.0
                     elif self.subtype == "mpu6050_disconnected":
                         sh["MPU6050"] = "DISCONNECTED"
+                        sh["MPU6500"] = "DISCONNECTED"
                         ax, ay, az, vib = 0.0, 0.0, 0.0, 0.0
                     elif self.subtype == "a3144_missing_pulses":
                         sh["A3144"] = "STALE"
@@ -244,19 +252,33 @@ class SimulationEngine:
                 cmd_rpm = 0.0
                 motor_status = "FAULT_LATCHED"
 
+            if self.scenario != "SENSOR_FAULT" or self.subtype != "ds18b20_disconnected":
+                temp1_val = self._current_temp
+                temp2_val = self._current_temp + random.uniform(-0.25, 0.25)
+
             telemetry = {
                 "device_id": settings.device_id,
                 "sequence": self._sequence,
                 "uptime_ms": uptime_ms,
                 "commanded_rpm": round(cmd_rpm, 1),
                 "actual_rpm": round(max(0.0, act_rpm), 1),
+                "motor_current": None,
+                "motor_voltage": None,
+                "motor_power": None,
                 "temperature": round(self._current_temp, 2),
+                "temperature_1": round(temp1_val, 2),
+                "temperature_2": round(temp2_val, 2),
+                "temperature_difference": round(abs(temp1_val - temp2_val), 2),
+                "temperature_1_status": t1_status,
+                "temperature_2_status": t2_status,
                 "vibration_rms": round(max(0.0, vib), 3),
                 "acceleration_x": round(ax, 3),
                 "acceleration_y": round(ay, 3),
                 "acceleration_z": round(az, 3),
+                "mpu_who_am_i": "0x70",
                 "pwm_duty": int(min(100, max(0, round((cmd_rpm / settings.max_safe_rpm) * 100)))) if motor_status == "RUNNING" else 0,
                 "motor_status": motor_status,
+                "system_state": "FAULT_LATCHED" if motor_status == "FAULT_LATCHED" else ("NORMAL_RUNNING" if motor_status == "RUNNING" else "STOPPED"),
                 "sensor_health": sh,
                 "fault_latched": bool(self.params.get("fault_latched", False)),
                 "heartbeat_age_ms": hb_age_ms,

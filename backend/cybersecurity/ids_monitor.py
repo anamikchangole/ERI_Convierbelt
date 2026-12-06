@@ -36,6 +36,10 @@ class CyberSecurityMonitor:
         "EMERGENCY_FAULT",
         "SET_CALIBRATION",
         "HEARTBEAT",
+        "ARM_HARDWARE",
+        "START_DEMO",
+        "STOP_DEMO",
+        "QUERY_DEMO_STATE",
     }
 
     def __init__(self):
@@ -214,7 +218,7 @@ class CyberSecurityMonitor:
                     "FALSE_DATA_INJECTION",
                     "SUSPECTED_ATTACK",
                     "CRITICAL",
-                    "False Data Injection detected: telemetry power/RPM values violate V*I physics and sequence continuity.",
+                    "False Data Injection detected: telemetry speed/PWM values contradict motor driver state and sequence continuity.",
                 ),
                 "replay_attempt": (
                     "REPLAY_ATTEMPT",

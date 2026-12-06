@@ -1,4 +1,6 @@
 import glob
+import hashlib
+import hmac
 import json
 import queue
 import threading
@@ -19,6 +21,9 @@ class PendingAck:
     event: threading.Event = field(default_factory=threading.Event)
     status: str = "TIMEOUT"
     detail: str = "No acknowledgement received within timeout"
+    system_state: Optional[str] = None
+    scenario_state: Optional[str] = None
+    fault_latched: Optional[bool] = None
     sent_at: float = field(default_factory=time.perf_counter)
     latency_ms: float = 0.0
 
@@ -29,8 +34,13 @@ class SerialManager:
     command dispatch with ACK tracking and heartbeat monitoring.
     """
 
-    def __init__(self, on_telemetry: Optional[Callable[[Dict[str, Any]], None]] = None):
+    def __init__(
+        self,
+        on_telemetry: Optional[Callable[[Dict[str, Any]], None]] = None,
+        on_boot: Optional[Callable[[Dict[str, Any]], None]] = None,
+    ):
         self.on_telemetry = on_telemetry
+        self.on_boot = on_boot
         self._serial: Optional[serial.Serial] = None
         self._port: Optional[str] = None
         self._baud: int = settings.serial_baud_rate
@@ -42,6 +52,8 @@ class SerialManager:
         self._pending_acks: Dict[str, PendingAck] = {}
         self._cmd_seq: int = 0
         self._last_rx_time: float = 0.0
+        self._last_boot_time: Optional[float] = None
+        self._last_ack: Optional[Dict[str, Any]] = None
         self._last_error: Optional[str] = None
         self._rx_count: int = 0
         self._raw_event_queue: queue.Queue = queue.Queue(maxsize=200)
@@ -91,10 +103,21 @@ class SerialManager:
         return self._port if self.is_connected else None
 
     @property
+    def last_ack(self) -> Optional[Dict[str, Any]]:
+        return self._last_ack
+
+    @property
     def last_rx_age_sec(self) -> Optional[float]:
         if self._last_rx_time <= 0:
             return None
         return round(time.time() - self._last_rx_time, 3)
+
+    def is_heartbeat_fresh(self, max_age_sec: Optional[float] = None) -> bool:
+        age = self.last_rx_age_sec
+        if age is None:
+            return False
+        limit = max_age_sec if max_age_sec is not None else settings.heartbeat_timeout_sec
+        return age <= limit
 
     def get_status(self) -> Dict[str, Any]:
         return {
@@ -103,6 +126,9 @@ class SerialManager:
             "baud_rate": self._baud,
             "rx_packets": self._rx_count,
             "last_rx_age_sec": self.last_rx_age_sec,
+            "heartbeat_fresh": self.is_heartbeat_fresh(),
+            "last_boot_at": self._last_boot_time,
+            "last_ack": self._last_ack,
             "last_error": self._last_error,
         }
 
@@ -182,11 +208,23 @@ class SerialManager:
 
         self._cmd_seq += 1
         cmd_id = f"CMD-{uuid.uuid4().hex[:10].upper()}"
+        ttl_ms = 10000
+        device_id = settings.device_id
+        hmac_msg = f"{cmd_id}:{cmd}:{self._cmd_seq}:{device_id}:{ttl_ms}".encode("utf-8")
+        hmac_sig = hmac.new(
+            settings.command_hmac_secret.encode("utf-8"),
+            hmac_msg,
+            hashlib.sha256,
+        ).hexdigest()
+
         payload: Dict[str, Any] = {
             "cmd_id": cmd_id,
+            "device_id": device_id,
             "seq": self._cmd_seq,
             "cmd": cmd,
+            "ttl_ms": ttl_ms,
             "auth_token": auth_token or settings.operator_session_token,
+            "hmac_signature": hmac_sig,
         }
         if params:
             payload.update(params)
@@ -227,13 +265,18 @@ class SerialManager:
         with self._ack_lock:
             self._pending_acks.pop(cmd_id, None)
 
-        return {
+        ack_result = {
             "cmd_id": cmd_id,
             "seq": self._cmd_seq,
             "status": pending.status,
             "detail": pending.detail,
+            "system_state": pending.system_state,
+            "scenario_state": pending.scenario_state,
+            "fault_latched": pending.fault_latched,
             "latency_ms": round(pending.latency_ms, 2),
         }
+        self._last_ack = ack_result
+        return ack_result
 
     def _heartbeat_loop(self) -> None:
         while self._running and self.is_connected:
@@ -262,8 +305,16 @@ class SerialManager:
                         if pending:
                             pending.status = packet.get("status", "OK")
                             pending.detail = packet.get("detail", "")
+                            pending.system_state = packet.get("system_state")
+                            pending.scenario_state = packet.get("scenario_state")
+                            pending.fault_latched = packet.get("fault_latched")
                             pending.latency_ms = (time.perf_counter() - pending.sent_at) * 1000.0
                             pending.event.set()
+                elif pkt_type == "boot":
+                    self._cmd_seq = 0
+                    self._last_boot_time = self._last_rx_time
+                    if self.on_boot:
+                        self.on_boot(packet)
                 elif pkt_type == "telemetry":
                     self._rx_count += 1
                     packet["_received_at"] = self._last_rx_time

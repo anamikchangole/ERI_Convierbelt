@@ -134,7 +134,7 @@ export const LiveMonitoringPage: React.FC<LiveMonitoringPageProps> = ({ liveHist
     <div className="space-y-5">
       <SectionGuide
         title="Live Charts"
-        useText="Shows 9 individual graphs for electricity, speed, heat, vibration, and system response time so you can spot changes over time."
+        useText="Shows 6 individual graphs for motor speed, dual DS18B20 temperature probes, vibration, and system response time so you can spot changes over time."
         workingText="Draws live readings as they arrive from your ESP32 or Simulator. You can pick the time range (5 min to 24 hours), save the data as an Excel/CSV file, or label a real reading to teach the AI."
       />
 
@@ -195,7 +195,7 @@ export const LiveMonitoringPage: React.FC<LiveMonitoringPageProps> = ({ liveHist
       <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
         <SingleMetricChart isDark={isDark} title="1. Actual Motor Speed (RPM)" subtitle="True speed measured by the magnet sensor" data={chartData} lines={[{ key: 'actual_rpm', name: 'Actual RPM', color: '#059669' }]} unit="RPM" />
         <SingleMetricChart isDark={isDark} title="2. Target vs Actual Speed" subtitle="A big gap means the motor is struggling" data={chartData} lines={[{ key: 'commanded_rpm', name: 'Target', color: '#94a3b8' }, { key: 'actual_rpm', name: 'Actual', color: '#4f46e5' }]} unit="RPM" />
-        <SingleMetricChart isDark={isDark} title="3. Motor Heat (Temperature)" subtitle="Shows if the motor is getting dangerously hot" data={chartData} lines={[{ key: 'temperature', name: 'Temp (°C)', color: '#e11d48' }]} unit="°C" />
+        <SingleMetricChart isDark={isDark} title="3. Dual DS18B20 Motor Heat (T1 / T2)" subtitle="Shows genuine individual temperatures on the shared GPIO4 OneWire bus" data={chartData} lines={[{ key: 'temperature_1', name: 'DS18B20 #1 (°C)', color: '#e11d48' }, { key: 'temperature_2', name: 'DS18B20 #2 (°C)', color: '#f59e0b' }, { key: 'temperature', name: 'Mean Temp (°C)', color: '#6366f1' }]} unit="°C" />
         <SingleMetricChart isDark={isDark} title="4. Vibration / Shake Level" subtitle="Spikes mean loose parts, imbalance, or bad bearings" data={chartData} lines={[{ key: 'vibration_rms', name: 'Shake', color: '#dc2626' }]} unit="m/s²" />
         <SingleMetricChart isDark={isDark} title="5. 3-Direction Shake (X / Y / Z)" subtitle="Sideways (X/Y) vs vertical (Z) movement" data={chartData} lines={[{ key: 'acceleration_x', name: 'Left-Right X', color: '#0284c7' }, { key: 'acceleration_y', name: 'Front-Back Y', color: '#d97706' }, { key: 'acceleration_z', name: 'Up-Down Z', color: '#059669' }]} unit="m/s²" />
         <SingleMetricChart isDark={isDark} title="6. AI Check Speed (Latency)" subtitle="How many milliseconds each safety check took" data={chartData} lines={[{ key: 'comm_latency_ms', name: 'Speed (ms)', color: '#7c3aed' }]} unit="ms" />

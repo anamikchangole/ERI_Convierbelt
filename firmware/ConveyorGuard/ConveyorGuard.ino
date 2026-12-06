@@ -1,17 +1,19 @@
 /**
  * ConveyorGuard AI - Intelligent Cyber-Physical Conveyor Belt Protection System
- * ESP32 Firmware (ESP32 DevKit V1 / ESP32-WROOM-32)
+ * ESP32 Firmware (ESP32 Dev Module / ESP32-WROOM-32)
  *
  * Modular Architecture:
- *  - config.h           : GPIO mapping and protection thresholds
- *  - sensors.h          : DS18B20 (async), MPU6050 (gravity-removed RMS), A3144 Hall ISR
- *  - motor_protection.h : BTS7960 PWM control, LED/Buzzer state table, autonomous latched safety
- *  - comms_protocol.h   : Newline-delimited JSON telemetry & authenticated command ACK/NACK handler
+ *  - config.h           : Confirmed GPIO mapping, thresholds, 4s demo timer
+ *  - secrets.h          : Local credentials (gitignored, see secrets.example.h)
+ *  - sensors.h          : Dual DS18B20 (ROM-addressed async), MPU6500 (WHO_AM_I 0x70),
+ *                         A3144 Hall ISR (GPIO32, 1 magnet/rev)
+ *  - motor_protection.h : BTS7960 PWM, active-HIGH/LOW buzzer (GPIO13), 4s demo state machine
+ *  - comms_protocol.h   : Structured JSON telemetry & authenticated command ACK/NACK handler
  *
  * Safety Note:
  *  - Motor remains disabled during startup, initialization failures, communication timeout,
  *    and latched fault states.
- *  - Hardware protection remains active even if host Python backend or UI disconnects.
+ *  - Genuine hardware faults always take immediate priority over any demonstration timer.
  */
 
 #include <Arduino.h>
@@ -27,6 +29,17 @@ CommsProtocol commsProtocol;
 
 unsigned long lastTelemetryMs = 0;
 
+void IRAM_ATTR SensorManager::onHallPulseIsr() {
+  uint32_t nowUs = (uint32_t)esp_timer_get_time();
+  uint32_t delta = nowUs - _isrLastPulseUs;
+  if (delta >= HALL_DEBOUNCE_US) {
+    _isrPulseIntervalUs = delta;
+    _isrLastPulseUs = nowUs;
+    _isrPulseCount++;
+    _isrNewPulse = true;
+  }
+}
+
 void setup() {
   Serial.begin(SERIAL_BAUD_RATE);
   delay(200);
@@ -34,7 +47,7 @@ void setup() {
   // Initialize hardware motor protection FIRST so motor stays safely OFF at boot
   motorController.begin();
 
-  // Initialize sensors (MPU6050, DS18B20, A3144 Hall)
+  // Initialize sensors (MPU6500 @ 0x68, Dual DS18B20 @ GPIO4, A3144 Hall @ GPIO32)
   sensorManager.begin(DEFAULT_PULSES_PER_REV);
 
   // Configure ESP32 Hardware Task Watchdog (WDT)
@@ -56,11 +69,12 @@ void setup() {
   Serial.print(DEVICE_ID);
   Serial.print("\",\"firmware\":\"");
   Serial.print(FIRMWARE_VERSION);
+  Serial.print("\",\"system_state\":\"");
+  Serial.print(systemStateStr(motorController.getSystemState()));
   Serial.println("\",\"motor_status\":\"STOPPED\"}");
 }
 
 void loop() {
-  // Feed ESP32 hardware watchdog
   esp_task_wdt_reset();
 
   // 1. Poll and validate incoming serial commands
@@ -69,7 +83,7 @@ void loop() {
   // 2. Non-blocking sensor acquisition
   sensorManager.update(motorController.getCommandedRpm());
 
-  // 3. Autonomous local hardware fault evaluation
+  // 3. Autonomous local hardware fault evaluation + 4-second demo timer
   motorController.evaluateProtection(sensorManager.getData());
 
   // 4. Emit periodic structured JSON telemetry at 5 Hz

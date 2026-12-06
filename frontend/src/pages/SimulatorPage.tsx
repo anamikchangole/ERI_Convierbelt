@@ -1,14 +1,22 @@
 import React, { useEffect, useState } from 'react';
-import { Play, Square, StepForward } from 'lucide-react';
+import { CheckCircle2, Cpu, FlaskConical, Play, ShieldAlert, ShieldCheck, Square, StepForward } from 'lucide-react';
 import { SectionGuide } from '../components/SectionGuide';
 import { api } from '../services/api';
+import { HardwareDemoStatus, LiveState } from '../types/conveyor';
 
 interface SimulatorPageProps {
   simStatus: any;
+  hardwareDemo: HardwareDemoStatus | null;
+  liveState: LiveState | null;
   onRefresh: () => void;
 }
 
-export const SimulatorPage: React.FC<SimulatorPageProps> = ({ simStatus, onRefresh }) => {
+export const SimulatorPage: React.FC<SimulatorPageProps> = ({
+  simStatus,
+  hardwareDemo,
+  liveState,
+  onRefresh,
+}) => {
   const catalog = simStatus?.catalog || {
     NORMAL: { label: 'Normal Operation', subtypes: [{ id: 'nominal_run', label: 'Nominal Conveyor Run' }] },
     MECHANICAL_FAULT: {
@@ -26,15 +34,16 @@ export const SimulatorPage: React.FC<SimulatorPageProps> = ({ simStatus, onRefre
     SENSOR_FAULT: {
       label: 'Sensor Fault',
       subtypes: [
+        { id: 'ds18b20_2_disconnected', label: 'DS18B20 Sensor 2 Failure (Demo)' },
         { id: 'ds18b20_disconnected', label: 'DS18B20 Disconnected / 85°C Reset' },
-        { id: 'mpu6050_disconnected', label: 'MPU6050 Disconnected / Zero Vector' },
+        { id: 'mpu6500_disconnected', label: 'MPU6500 Disconnected / Zero Vector' },
         { id: 'a3144_missing_pulses', label: 'A3144 Hall Missing Pulses' },
       ],
     },
     CYBERATTACK: {
       label: 'Cyberattack',
       subtypes: [
-        { id: 'unauthorized_command', label: 'Unauthorized Control Request' },
+        { id: 'unauthorized_command', label: 'Unauthorized Command Validation Probe' },
         { id: 'command_manipulation', label: 'Command Manipulation' },
         { id: 'false_data_injection', label: 'False Data Injection (FDI)' },
         { id: 'replay_attempt', label: 'Replay Attempt' },
@@ -44,12 +53,29 @@ export const SimulatorPage: React.FC<SimulatorPageProps> = ({ simStatus, onRefre
     },
   };
 
+  const [mode, setMode] = useState<'SIMULATION' | 'HARDWARE_DEMO'>(
+    hardwareDemo?.mode === 'HARDWARE_DEMO' ? 'HARDWARE_DEMO' : 'SIMULATION'
+  );
   const [scenario, setScenario] = useState<string>('NORMAL');
   const [subtype, setSubtype] = useState<string>('nominal_run');
   const [cmdRpm, setCmdRpm] = useState(100);
   const [loadFactor, setLoadFactor] = useState(1.0);
   const [ambientTemp, setAmbientTemp] = useState(30);
   const [vibMult, setVibMult] = useState(1.0);
+  const [actionMsg, setActionMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const [countdownMs, setCountdownMs] = useState<number>(hardwareDemo?.remaining_ms ?? 0);
+
+  useEffect(() => {
+    setCountdownMs(hardwareDemo?.remaining_ms ?? 0);
+  }, [hardwareDemo?.remaining_ms, hardwareDemo?.demo_state]);
+
+  useEffect(() => {
+    if (hardwareDemo?.demo_state !== 'DEMO_ACTIVE' || countdownMs <= 0) return;
+    const id = window.setInterval(() => {
+      setCountdownMs((prev) => Math.max(0, prev - 200));
+    }, 200);
+    return () => clearInterval(id);
+  }, [hardwareDemo?.demo_state]);
 
   useEffect(() => {
     if (catalog[scenario]?.subtypes?.length) {
@@ -67,23 +93,83 @@ export const SimulatorPage: React.FC<SimulatorPageProps> = ({ simStatus, onRefre
     vibration_multiplier: vibMult,
   };
 
+  const hwConnected = Boolean(liveState?.hardware_connection?.connected || hardwareDemo?.hardware_connected);
+  const hwArmed = Boolean(liveState?.hardware_armed ?? hardwareDemo?.hardware_armed);
+  const hwDemoActiveOrLatched =
+    hardwareDemo?.mode === 'HARDWARE_DEMO' &&
+    ['NORMAL_CONTINUOUS', 'DEMO_ACTIVE', 'FAULT_LATCHED', 'STOPPED_PENDING_RESET'].includes(
+      hardwareDemo?.demo_state || ''
+    );
+  const genuineFaultActive = Boolean(liveState?.genuine_fault_active);
+
+  const handleArm = async (armed: boolean) => {
+    try {
+      const res = await api.armHardware(armed);
+      setActionMsg({ ok: Boolean(res.accepted), text: res.detail || (armed ? 'Hardware Armed' : 'Hardware Disarmed') });
+      onRefresh();
+    } catch (e: any) {
+      setActionMsg({ ok: false, text: e.message });
+    }
+  };
+
   const handleStart = async () => {
-    await api.startSim(scenario, subtype, paramsPayload);
-    onRefresh();
+    try {
+      if (mode === 'HARDWARE_DEMO') {
+        const res = await api.startSim(scenario, subtype, paramsPayload, {
+          mode: 'HARDWARE_DEMO',
+          arm_hardware: false,
+        });
+        setActionMsg({
+          ok: Boolean(res.accepted),
+          text: res.detail || `HARDWARE_DEMO ${scenario} accepted (${res.scenario_run_id})`,
+        });
+      } else {
+        await api.startSim(scenario, subtype, paramsPayload, { mode: 'SIMULATION' });
+        setActionMsg({ ok: true, text: `Software Simulation started (${scenario})` });
+      }
+      onRefresh();
+    } catch (e: any) {
+      setActionMsg({ ok: false, text: e.message });
+    }
   };
 
   const handleUpdate = async (newScenario = scenario, newSubtype = subtype) => {
-    await api.updateSim(newScenario, newSubtype, paramsPayload);
+    if (mode === 'HARDWARE_DEMO') return;
+    await api.updateSim(newScenario, newSubtype, paramsPayload, 'SIMULATION');
     onRefresh();
   };
 
   const handleStop = async () => {
-    await api.stopSim();
-    onRefresh();
+    try {
+      const res = await api.stopSim(mode);
+      setActionMsg({
+        ok: res.accepted !== false,
+        text: res.detail || (mode === 'HARDWARE_DEMO' ? 'Hardware demo stopped.' : 'Simulator stopped.'),
+      });
+      onRefresh();
+    } catch (e: any) {
+      setActionMsg({ ok: false, text: e.message });
+    }
+  };
+
+  const handleResolveActiveIncident = async () => {
+    const incId = hardwareDemo?.active_incident_id || liveState?.active_incident?.incident_id;
+    if (!incId) return;
+    try {
+      const res = await api.resolveIncident(incId, 'RESOLVED', 'Resolved via Simulator recovery flow.');
+      const rec = res.hardware_demo_recovery;
+      setActionMsg({
+        ok: true,
+        text: rec?.detail || `Incident ${incId} resolved.`,
+      });
+      onRefresh();
+    } catch (e: any) {
+      setActionMsg({ ok: false, text: e.message });
+    }
   };
 
   const handleStep = async () => {
-    await api.updateSim(scenario, subtype, paramsPayload);
+    await api.updateSim(scenario, subtype, paramsPayload, 'SIMULATION');
     await api.stepSim();
     onRefresh();
   };
@@ -91,19 +177,151 @@ export const SimulatorPage: React.FC<SimulatorPageProps> = ({ simStatus, onRefre
   return (
     <div className="space-y-5">
       <SectionGuide
-        title="Practice Simulator (Test Without Real Hardware)"
-        useText="Lets you pretend a problem happened (like an overloaded belt, broken wire, or hacker attack) to watch how ConveyorGuard catches it—even when your ESP32 board is not plugged in."
-        workingText="Creates fake live sensor numbers on your computer and sends them through the exact same AI, charts, and alarm screen. Your real physical motor stays completely untouched."
+        title="Scenario Simulator &amp; Physical Hardware Demo"
+        useText="Choose between isolated software simulation (no physical motor motion) or explicitly armed Hardware Demo mode to test Normal Operation, Mechanical Fault, Sensor Fault (DS18B20 Sensor 2), and Cyberattack on the real ESP32."
+        workingText="In Practice Simulator mode, hardware stays untouched. In Hardware Demo mode, normal continuous running or a safe 4-second hardware demonstration runs under ESP32 safety supervision and requires both Stop Simulation AND Resolve Incident for safe recovery."
       />
-      <div className="scada-card p-4 bg-amber-50/70 dark:bg-amber-500/10 border-amber-200 dark:border-amber-500/30 flex flex-wrap items-center justify-between gap-3">
-        <div className="text-xs text-amber-950 dark:text-amber-200 max-w-3xl">
-          <span className="font-semibold">Safe Practice Mode: </span>
-          Everything runs safely inside software so you will never break or overheat the real motor.
+
+      {/* Mode Switcher */}
+      <div className="scada-card p-4 flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap gap-2">
+          <button
+            onClick={() => setMode('SIMULATION')}
+            disabled={hwDemoActiveOrLatched}
+            className={`px-4 py-2 text-xs font-semibold rounded-xl border inline-flex items-center gap-2 transition-colors disabled:opacity-50 ${
+              mode === 'SIMULATION'
+                ? 'bg-[#4F39F6] border-[#4F39F6] text-white'
+                : 'bg-slate-50 dark:bg-zinc-900 border-slate-200 dark:border-zinc-800 text-slate-700 dark:text-zinc-200'
+            }`}
+          >
+            <FlaskConical className="w-3.5 h-3.5" /> Practice Simulator (Software Only)
+          </button>
+          <button
+            onClick={() => setMode('HARDWARE_DEMO')}
+            className={`px-4 py-2 text-xs font-semibold rounded-xl border inline-flex items-center gap-2 transition-colors ${
+              mode === 'HARDWARE_DEMO'
+                ? 'bg-slate-900 dark:bg-[#4F39F6] border-slate-900 dark:border-[#4F39F6] text-white'
+                : 'bg-slate-50 dark:bg-zinc-900 border-slate-200 dark:border-zinc-800 text-slate-700 dark:text-zinc-200'
+            }`}
+          >
+            <Cpu className="w-3.5 h-3.5" /> Hardware Demo Mode (Live ESP32)
+          </button>
         </div>
-        <span className={simStatus?.active ? 'pill-amber' : 'pill-slate'}>
-          {simStatus?.active ? 'SIMULATOR RUNNING' : 'SIMULATOR STOPPED'}
+
+        <span
+          className={
+            mode === 'HARDWARE_DEMO'
+              ? hwDemoActiveOrLatched
+                ? 'pill-red'
+                : hwArmed
+                ? 'pill-green'
+                : 'pill-amber'
+              : simStatus?.active
+              ? 'pill-amber'
+              : 'pill-slate'
+          }
+        >
+          {mode === 'HARDWARE_DEMO'
+            ? `HW DEMO: ${hardwareDemo?.demo_state || 'IDLE'}`
+            : simStatus?.active
+            ? 'SIMULATOR RUNNING'
+            : 'SIMULATOR STOPPED'}
         </span>
       </div>
+
+      {mode === 'HARDWARE_DEMO' && (
+        <div className="scada-card p-4 bg-slate-50 dark:bg-zinc-900/70 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <span className={hwConnected ? 'pill-green' : 'pill-red'}>
+                ESP32 {hwConnected ? 'CONNECTED' : 'DISCONNECTED'}
+              </span>
+              <span className={hardwareDemo?.heartbeat_fresh ? 'pill-green' : 'pill-amber'}>
+                Heartbeat {hardwareDemo?.heartbeat_fresh ? 'FRESH' : 'STALE/WAITING'}
+              </span>
+              <span className={hwArmed ? 'pill-indigo' : 'pill-slate'}>
+                {hwArmed ? 'HARDWARE ARMED' : 'DISARMED'}
+              </span>
+              {hardwareDemo?.demo_state === 'DEMO_ACTIVE' && (
+                <span className="pill-amber font-mono">
+                  4s TIMER: {(countdownMs / 1000).toFixed(1)}s LEFT
+                </span>
+              )}
+              {genuineFaultActive && (
+                <span className="pill-red">GENUINE HARDWARE FAULT OVERRIDE</span>
+              )}
+            </div>
+
+            <div className="flex items-center gap-2">
+              <button
+                onClick={() => handleArm(!hwArmed)}
+                disabled={!hwConnected || hwDemoActiveOrLatched}
+                className={hwArmed ? 'scada-btn-secondary disabled:opacity-40' : 'scada-btn-primary disabled:opacity-40'}
+              >
+                {hwArmed ? <ShieldAlert className="w-3.5 h-3.5" /> : <ShieldCheck className="w-3.5 h-3.5" />}
+                {hwArmed ? 'Disarm Hardware' : 'Arm Hardware'}
+              </button>
+            </div>
+          </div>
+
+          {hardwareDemo?.mode === 'HARDWARE_DEMO' && (
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs pt-2 border-t border-slate-200 dark:border-zinc-800">
+              <div className="p-2.5 rounded-lg bg-white dark:bg-zinc-950 border border-slate-200/70 dark:border-zinc-800">
+                <div className="text-slate-400 text-[11px]">Run ID &amp; Scenario</div>
+                <div className="font-mono font-semibold text-slate-900 dark:text-white mt-0.5 truncate">
+                  {hardwareDemo.scenario_run_id || '—'} · {hardwareDemo.scenario}
+                </div>
+              </div>
+              <div className="p-2.5 rounded-lg bg-white dark:bg-zinc-950 border border-slate-200/70 dark:border-zinc-800">
+                <div className="text-slate-400 text-[11px]">Two-Step Recovery Progress</div>
+                <div className="font-semibold text-slate-800 dark:text-zinc-200 mt-0.5 flex flex-wrap gap-2">
+                  <span className={hardwareDemo.simulation_stopped ? 'text-emerald-600' : 'text-amber-600'}>
+                    1. Stop Sim: {hardwareDemo.simulation_stopped ? 'Done' : 'Pending'}
+                  </span>
+                  <span>·</span>
+                  <span className={hardwareDemo.incident_resolved ? 'text-emerald-600' : 'text-amber-600'}>
+                    2. Resolve: {hardwareDemo.incident_resolved ? 'Done' : 'Pending'}
+                  </span>
+                </div>
+              </div>
+              <div className="p-2.5 rounded-lg bg-white dark:bg-zinc-950 border border-slate-200/70 dark:border-zinc-800 flex items-center justify-between gap-2">
+                <div>
+                  <div className="text-slate-400 text-[11px]">ESP32 ACK Status</div>
+                  <div className="font-mono text-slate-800 dark:text-zinc-200 mt-0.5">
+                    {hardwareDemo.last_ack?.status || '—'}
+                  </div>
+                </div>
+                {(hardwareDemo.active_incident_id || liveState?.active_incident?.incident_id) && !hardwareDemo.incident_resolved && (
+                  <button
+                    onClick={handleResolveActiveIncident}
+                    className="px-2.5 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg font-semibold inline-flex items-center gap-1"
+                  >
+                    <CheckCircle2 className="w-3.5 h-3.5" /> Resolve Incident
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
+          {hardwareDemo?.last_recovery_error && (
+            <div className="text-xs text-rose-700 dark:text-rose-300 bg-rose-50 dark:bg-rose-500/15 border border-rose-200 dark:border-rose-500/30 px-3 py-2 rounded-lg">
+              {hardwareDemo.last_recovery_error}
+            </div>
+          )}
+        </div>
+      )}
+
+      {actionMsg && (
+        <div
+          className={`text-xs px-4 py-2.5 rounded-xl border ${
+            actionMsg.ok
+              ? 'bg-indigo-50 dark:bg-indigo-500/15 border-indigo-200 dark:border-indigo-500/30 text-indigo-800 dark:text-indigo-200'
+              : 'bg-rose-50 dark:bg-rose-500/15 border-rose-200 dark:border-rose-500/30 text-rose-800 dark:text-rose-200'
+          }`}
+        >
+          {actionMsg.text}
+        </div>
+      )}
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
         <div className="scada-card p-5 space-y-4">
@@ -113,8 +331,9 @@ export const SimulatorPage: React.FC<SimulatorPageProps> = ({ simStatus, onRefre
             {Object.entries(catalog).map(([key, cfg]: [string, any]) => (
               <button
                 key={key}
+                disabled={mode === 'HARDWARE_DEMO' && hwDemoActiveOrLatched}
                 onClick={() => setScenario(key)}
-                className={`px-3.5 py-2.5 text-xs font-medium rounded-lg border text-left transition-colors ${
+                className={`px-3.5 py-2.5 text-xs font-medium rounded-lg border text-left transition-colors disabled:opacity-50 ${
                   scenario === key
                     ? 'bg-slate-900 dark:bg-[#4F39F6] border-slate-900 dark:border-[#4F39F6] text-white'
                     : 'bg-slate-50 dark:bg-zinc-900 border-slate-200 dark:border-zinc-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-zinc-800'
@@ -129,11 +348,12 @@ export const SimulatorPage: React.FC<SimulatorPageProps> = ({ simStatus, onRefre
             <label className="scada-label block mb-1.5">Specific Problem to Simulate</label>
             <select
               value={subtype}
+              disabled={mode === 'HARDWARE_DEMO' && hwDemoActiveOrLatched}
               onChange={(e) => {
                 setSubtype(e.target.value);
-                if (simStatus?.active) handleUpdate(scenario, e.target.value);
+                if (mode === 'SIMULATION' && simStatus?.active) handleUpdate(scenario, e.target.value);
               }}
-              className="scada-input w-full"
+              className="scada-input w-full disabled:opacity-50"
             >
               {(catalog[scenario]?.subtypes || []).map((st: any) => (
                 <option key={st.id} value={st.id}>
@@ -146,23 +366,31 @@ export const SimulatorPage: React.FC<SimulatorPageProps> = ({ simStatus, onRefre
           <div className="flex flex-wrap gap-2 pt-1">
             <button
               onClick={handleStart}
-              className="px-3.5 py-2 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium rounded-lg inline-flex items-center gap-1.5 shadow-sm"
+              disabled={mode === 'HARDWARE_DEMO' && (hwDemoActiveOrLatched || !hwConnected || !hwArmed)}
+              className="px-3.5 py-2 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 disabled:cursor-not-allowed text-white text-xs font-medium rounded-lg inline-flex items-center gap-1.5 shadow-sm"
             >
-              <Play className="w-3.5 h-3.5" /> {simStatus?.active ? 'Restart Test' : 'Start Test'}
+              <Play className="w-3.5 h-3.5" />{' '}
+              {mode === 'HARDWARE_DEMO'
+                ? 'Start Hardware Demo'
+                : simStatus?.active
+                ? 'Restart Test'
+                : 'Start Test'}
             </button>
-            {simStatus?.active && (
+            {mode === 'SIMULATION' && simStatus?.active && (
               <button onClick={() => handleUpdate()} className="scada-btn-accent">
                 Trigger Problem Now
               </button>
             )}
-            <button onClick={handleStep} className="scada-btn-secondary">
-              <StepForward className="w-3.5 h-3.5" /> Step 1 Second
-            </button>
+            {mode === 'SIMULATION' && (
+              <button onClick={handleStep} className="scada-btn-secondary">
+                <StepForward className="w-3.5 h-3.5" /> Step 1 Second
+              </button>
+            )}
             <button
               onClick={handleStop}
               className="px-3.5 py-2 bg-red-600 hover:bg-red-500 text-white text-xs font-medium rounded-lg inline-flex items-center gap-1.5 shadow-sm"
             >
-              <Square className="w-3.5 h-3.5" /> Stop Test
+              <Square className="w-3.5 h-3.5" /> {mode === 'HARDWARE_DEMO' ? 'Stop Simulation' : 'Stop Test'}
             </button>
           </div>
         </div>

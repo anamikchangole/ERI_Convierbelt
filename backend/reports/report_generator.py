@@ -68,6 +68,7 @@ HTML_REPORT_TEMPLATE = """<!DOCTYPE html>
     <div class="kv"><div class="k">Category / Subtype</div><div class="v">{{ incident.category }} / {{ incident.probable_subtype }}</div></div>
     <div class="kv"><div class="k">Affected Component</div><div class="v">{{ incident.affected_component }}</div></div>
     <div class="kv"><div class="k">Resolution Status</div><div class="v">{{ incident.resolution_status }} (Grouped Events: {{ incident.event_count }})</div></div>
+    {% if incident.scenario_run_id %}<div class="kv"><div class="k">Scenario Run ID</div><div class="v">{{ incident.scenario_run_id }}</div></div>{% endif %}
   </div>
 
   <h2>2. Sensor Telemetry (Before vs During Incident)</h2>
@@ -88,6 +89,10 @@ HTML_REPORT_TEMPLATE = """<!DOCTYPE html>
     <strong>Motor Stop Confirmed (0 RPM):</strong> {{ incident.motor_stop_confirmed }}
   </div>
   <pre style="background:#0a101f; border:1px solid #1e293b; padding:12px; overflow:auto; font-size:12px;">{{ det_json }}</pre>
+  {% if sim_json != "{}" and sim_json != "null" %}
+  <div class="note"><strong>Simulated / Hardware Demo Evidence (Separately Labelled):</strong></div>
+  <pre style="background:#0a101f; border:1px solid #1e293b; padding:12px; overflow:auto; font-size:12px;">{{ sim_json }}</pre>
+  {% endif %}
 
   <h2>4. Explainable AI (SHAP) Analysis</h2>
   <div class="note">
@@ -142,14 +147,14 @@ class ReportGenerator:
                 for spine in ax.spines.values():
                     spine.set_color("#334155")
 
-            ax1.plot(xs, [r.get("actual_rpm", 0) for r in trend], color="#06b6d4", label="Actual RPM", lw=1.6)
-            ax1.plot(xs, [r.get("commanded_rpm", 0) for r in trend], color="#94a3b8", linestyle="--", label="Cmd RPM", lw=1.2)
+            ax1.plot(xs, [r.get("actual_rpm") if r.get("actual_rpm") is not None else 0 for r in trend], color="#06b6d4", label="Actual RPM", lw=1.6)
+            ax1.plot(xs, [r.get("commanded_rpm") if r.get("commanded_rpm") is not None else 0 for r in trend], color="#94a3b8", linestyle="--", label="Cmd RPM", lw=1.2)
             ax1.set_ylabel("RPM", color="#cbd5e1", fontsize=8)
             ax1.legend(loc="upper left", fontsize=7, facecolor="#0f172a", labelcolor="#e2e8f0")
             ax1.set_title("Pre-Incident & Fault Telemetry Trend", color="#f8fafc", fontsize=9)
 
-            ax2.plot(xs, [r.get("temperature", 0) for r in trend], color="#f59e0b", label="Temp (°C)", lw=1.5)
-            ax2.plot(xs, [r.get("vibration_rms", 0) for r in trend], color="#ef4444", label="Vibration RMS", lw=1.5)
+            ax2.plot(xs, [r.get("temperature") if r.get("temperature") is not None else 0 for r in trend], color="#f59e0b", label="Temp (°C)", lw=1.5)
+            ax2.plot(xs, [r.get("vibration_rms") if r.get("vibration_rms") is not None else 0 for r in trend], color="#ef4444", label="Vibration RMS", lw=1.5)
             ax2.set_ylabel("°C / m/s²", color="#cbd5e1", fontsize=8)
             ax2.set_xlabel("Sample Index", color="#cbd5e1", fontsize=8)
             ax2.legend(loc="upper left", fontsize=7, facecolor="#0f172a", labelcolor="#e2e8f0")
@@ -193,6 +198,7 @@ class ReportGenerator:
         before = incident.readings_before_json or {}
         during = incident.readings_during_json or {}
         det_ev = incident.deterministic_evidence_json or {}
+        sim_ev = incident.simulated_evidence_json or {}
         sec_ev = incident.security_evidence_json or {}
         ai_pred = incident.ai_prediction_json or {}
         shap_exp = incident.shap_explanation_json or {}
@@ -207,6 +213,7 @@ class ReportGenerator:
                     "device_id": incident.device_id,
                     "timestamp": timestamp_str,
                     "source_mode": incident.source_mode,
+                    "scenario_run_id": incident.scenario_run_id,
                     "category": incident.category,
                     "probable_subtype": incident.probable_subtype,
                     "affected_component": incident.affected_component,
@@ -222,6 +229,7 @@ class ReportGenerator:
                 "readings_before": before,
                 "readings_during": during,
                 "deterministic_evidence": det_ev,
+                "simulated_evidence": sim_ev,
                 "security_evidence": sec_ev,
                 "ai_prediction": ai_pred,
                 "shap_explanation": shap_exp,
@@ -236,6 +244,7 @@ class ReportGenerator:
                 before=before,
                 during=during,
                 det_json=json.dumps(det_ev, indent=2),
+                sim_json=json.dumps(sim_ev, indent=2),
                 ai_pred=ai_pred,
                 shap_exp=shap_exp,
             )
@@ -322,9 +331,21 @@ class ReportGenerator:
         # 3. Sensor Telemetry
         story.append(Paragraph("3. Sensor Telemetry (Before vs During Incident)", h2_style))
         tel_rows = [["Parameter", "Before Incident", "During Incident"]]
-        for k in ["commanded_rpm", "actual_rpm", "temperature", "vibration_rms", "pwm_duty", "motor_status"]:
+        for k in [
+            "commanded_rpm",
+            "actual_rpm",
+            "temperature",
+            "temperature_1",
+            "temperature_2",
+            "temperature_difference",
+            "vibration_rms",
+            "pwm_duty",
+            "motor_status",
+        ]:
             if k in during or k in before:
-                tel_rows.append([k, str(before.get(k, "-")), str(during.get(k, "-"))])
+                b_val = before.get(k)
+                d_val = during.get(k)
+                tel_rows.append([k, "N/A" if b_val is None else str(b_val), "N/A" if d_val is None else str(d_val)])
         t_tel = Table(tel_rows, colWidths=[58 * mm, 60 * mm, 60 * mm])
         t_tel.setStyle(TableStyle([
             ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#0f172a")),
@@ -338,6 +359,8 @@ class ReportGenerator:
         # 4 & 5. Fault Classification & Diagnostic Evidence
         story.append(Paragraph("4. Fault Classification & 5. Diagnostic / Security Evidence", h2_style))
         story.append(Paragraph(f"<b>Deterministic Rules Evidence:</b> {json.dumps(det_ev)}", body_style))
+        if getattr(incident, "simulated_evidence_json", None):
+            story.append(Paragraph(f"<b>Simulated / Hardware Demo Evidence:</b> {json.dumps(incident.simulated_evidence_json)}", body_style))
         if sec_ev:
             story.append(Paragraph(f"<b>Cybersecurity IDS Evidence:</b> {json.dumps(sec_ev)}", body_style))
 

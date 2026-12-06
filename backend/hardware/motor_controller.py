@@ -19,6 +19,10 @@ class MotorController:
         "EMERGENCY_FAULT",
         "SET_CALIBRATION",
         "HEARTBEAT",
+        "ARM_HARDWARE",
+        "START_DEMO",
+        "STOP_DEMO",
+        "QUERY_DEMO_STATE",
     }
 
     def __init__(self, serial_manager: SerialManager):
@@ -30,10 +34,23 @@ class MotorController:
         self.physical_stop_confirmed_at: Optional[float] = None
         self.last_known_fault_latched: bool = False
         self.last_known_actual_rpm: float = 0.0
+        self.last_known_system_state: str = "STOPPED"
+        self.last_known_armed: bool = False
 
-    def update_observed_state(self, fault_latched: bool, actual_rpm: float, motor_status: str) -> None:
+    def update_observed_state(
+        self,
+        fault_latched: bool,
+        actual_rpm: float,
+        motor_status: str,
+        system_state: Optional[str] = None,
+        hardware_armed: Optional[bool] = None,
+    ) -> None:
         self.last_known_fault_latched = fault_latched
         self.last_known_actual_rpm = actual_rpm
+        if system_state is not None:
+            self.last_known_system_state = system_state
+        if hardware_armed is not None:
+            self.last_known_armed = hardware_armed
         if motor_status == "RUNNING" and actual_rpm > 1.0:
             self.physical_stop_confirmed = False
         elif actual_rpm <= 0.5 and motor_status in ("STOPPED", "FAULT_LATCHED"):
@@ -80,12 +97,16 @@ class MotorController:
                     "detail": f"Target RPM {target_rpm} outside safe range [{min_safe_rpm}, {max_safe_rpm}]",
                 }
 
-        if cmd in ("STOP_MOTOR", "EMERGENCY_FAULT"):
+        if cmd in ("STOP_MOTOR", "EMERGENCY_FAULT", "STOP_DEMO"):
             self.stop_command_issued_at = time.time()
             self.physical_stop_confirmed = self.last_known_actual_rpm <= 0.5
 
         ack = self.serial.send_command(cmd=cmd, params=params, auth_token=auth_token)
         self.last_ack = ack
+        if cmd == "RESET_FAULT" and ack.get("status") == "OK":
+            self.last_known_fault_latched = bool(ack.get("fault_latched", False))
+        if cmd == "ARM_HARDWARE" and ack.get("status") == "OK":
+            self.last_known_armed = bool(params.get("armed", True))
         return {
             "accepted": ack.get("status") == "OK",
             **ack,

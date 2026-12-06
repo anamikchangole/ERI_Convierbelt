@@ -62,7 +62,7 @@ export const XaiAnalysisPage: React.FC<XaiAnalysisPageProps> = ({
       <SectionGuide
         title="How the AI Thinks (Plain Explanation)"
         useText="Shows you WHY the AI thinks the machine is healthy or has a problem, instead of just guessing silently."
-        workingText="The AI checks current, speed, vibration, and heat together. The red bars below show which sensor readings pushed the AI toward flagging a fault, while safety rules always double-check separately."
+        workingText="The AI checks motor speed, vibration, and heat together. The red bars below show which sensor readings pushed the AI toward flagging a fault, while safety rules always double-check separately."
       />
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
         <div className="bento-card p-6 space-y-3.5 lg:col-span-2">

@@ -45,10 +45,11 @@ const HmiSwitch: React.FC<{
 );
 
 const GPIO_TABLE = [
-  { tag: 'TEMP_ONEWIRE', module: 'DS18B20', signal: 'DATA', pin: 'GPIO4', bus: 'OneWire (4.7k pull-up)', dir: 'INPUT' },
-  { tag: 'IMU_SDA', module: 'MPU6050', signal: 'SDA', pin: 'GPIO21', bus: 'I2C 0x68', dir: 'BIDIR' },
-  { tag: 'IMU_SCL', module: 'MPU6050', signal: 'SCL', pin: 'GPIO22', bus: 'I2C 0x68', dir: 'OUTPUT' },
-  { tag: 'HALL_RPM', module: 'A3144', signal: 'OUT', pin: 'GPIO32', bus: 'Hardware ISR (FALLING)', dir: 'INPUT' },
+  { tag: 'TEMP_ONEWIRE_1', module: 'DS18B20 #1', signal: 'DATA', pin: 'GPIO4', bus: 'OneWire Shared Bus (4.7k pull-up)', dir: 'INPUT' },
+  { tag: 'TEMP_ONEWIRE_2', module: 'DS18B20 #2', signal: 'DATA', pin: 'GPIO4', bus: 'OneWire Shared Bus (ROM Addressed)', dir: 'INPUT' },
+  { tag: 'IMU_SDA', module: 'MPU6500', signal: 'SDA', pin: 'GPIO21', bus: 'I2C 0x68 (WHO_AM_I 0x70)', dir: 'BIDIR' },
+  { tag: 'IMU_SCL', module: 'MPU6500', signal: 'SCL', pin: 'GPIO22', bus: 'I2C 0x68 (400 kHz)', dir: 'OUTPUT' },
+  { tag: 'HALL_RPM', module: 'A3144', signal: 'OUT', pin: 'GPIO32', bus: 'Hardware ISR (FALLING, 1 PPR)', dir: 'INPUT' },
   { tag: 'DRV_RPWM', module: 'BTS7960', signal: 'RPWM', pin: 'GPIO25', bus: 'LEDC 20 kHz PWM', dir: 'OUTPUT' },
   { tag: 'DRV_LPWM', module: 'BTS7960', signal: 'LPWM', pin: 'GPIO26', bus: 'Held 0V (Unidirectional)', dir: 'OUTPUT' },
   { tag: 'DRV_R_EN', module: 'BTS7960', signal: 'R_EN', pin: 'GPIO27', bus: 'Digital Enable', dir: 'OUTPUT' },
@@ -56,7 +57,7 @@ const GPIO_TABLE = [
   { tag: 'IND_RUN', module: 'Green LED', signal: 'RUN', pin: 'GPIO18', bus: 'Digital Indicator', dir: 'OUTPUT' },
   { tag: 'IND_STOP', module: 'Red LED', signal: 'STOP', pin: 'GPIO19', bus: 'Digital Indicator', dir: 'OUTPUT' },
   { tag: 'IND_ALERT', module: 'Yellow LED', signal: 'ALERT', pin: 'GPIO23', bus: 'Digital Indicator', dir: 'OUTPUT' },
-  { tag: 'ANN_BUZZER', module: 'Active Buzzer', signal: 'BC547 Base', pin: 'GPIO33', bus: 'NPN Transistor Driver', dir: 'OUTPUT' },
+  { tag: 'ANN_BUZZER', module: 'Active-HIGH Buzzer', signal: 'CTRL', pin: 'GPIO13', bus: 'Digital HIGH=ON (Configurable Polarity)', dir: 'OUTPUT' },
 ];
 
 export const SettingsPage: React.FC = () => {
@@ -70,8 +71,9 @@ export const SettingsPage: React.FC = () => {
     max_safe_temp_c: 65,
     max_safe_vibration_rms: 1.8,
     heartbeat_timeout_sec: 5.0,
+    buzzer_active_high: true,
     redundant_sensors_json: {
-      ds18b20_count: 1,
+      ds18b20_count: 2,
       mpu6050_count: 1,
       independent_belt_rpm_sensor: false,
     },
@@ -638,7 +640,13 @@ export const SettingsPage: React.FC = () => {
                         }),
                     },
                     {
-                      label: 'Dual MPU6050 Accelerometers',
+                      label: 'Active-HIGH Buzzer Polarity (GPIO13)',
+                      desc: 'HIGH = Buzzer ON (default for wired hardware); turn OFF for Active-LOW modules',
+                      checked: form.buzzer_active_high !== false,
+                      toggle: (c: boolean) => setForm({ ...form, buzzer_active_high: c }),
+                    },
+                    {
+                      label: 'Dual MPU6500/MPU6050 Accelerometers',
                       desc: 'Cross-checks vibration RMS on motor and idle roller housings',
                       checked: (form.redundant_sensors_json?.mpu6050_count || 1) > 1,
                       toggle: (c: boolean) =>
@@ -683,7 +691,7 @@ export const SettingsPage: React.FC = () => {
                     Fixed wiring map so you know exactly where to plug every sensor and the motor driver.
                   </p>
                 </div>
-                <span className="pill-slate font-mono">12 WIRES MAPPED</span>
+                <span className="pill-slate font-mono">13 SIGNALS MAPPED</span>
               </div>
               <div className="overflow-x-auto">
                 <table className="w-full text-xs">

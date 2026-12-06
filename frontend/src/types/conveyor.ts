@@ -18,16 +18,52 @@ export interface TelemetryPayload {
   commanded_rpm: number;
   actual_rpm: number;
   temperature: number;
+  temperature_1?: number | null;
+  temperature_2?: number | null;
+  temperature_difference?: number | null;
+  temperature_1_status?: string;
+  temperature_2_status?: string;
+  motor_current?: number | null;
+  motor_voltage?: number | null;
+  motor_power?: number | null;
+  mpu_who_am_i?: string;
   vibration_rms: number;
   acceleration_x: number;
   acceleration_y: number;
   acceleration_z: number;
   pwm_duty: number;
   motor_status: string;
+  system_state?: string;
+  armed?: boolean;
   sensor_health: Record<string, string>;
   fault_latched: boolean;
+  genuine_fault_active?: boolean;
   fault_reason?: string;
   heartbeat_age_ms?: number;
+}
+
+export interface HardwareDemoStatus {
+  active: boolean;
+  mode: 'NONE' | 'HARDWARE_DEMO';
+  scenario: string;
+  subtype: string;
+  scenario_run_id: string | null;
+  demo_state: string;
+  target_rpm: number;
+  duration_ms: number;
+  elapsed_ms: number;
+  remaining_ms: number;
+  incident_resolved: boolean;
+  simulation_stopped: boolean;
+  active_incident_id: string | null;
+  recovery_ready: boolean;
+  last_recovery_error: string | null;
+  last_ack: Record<string, any> | null;
+  simulated_evidence: Record<string, any> | null;
+  rejected_command: Record<string, any> | null;
+  hardware_connected: boolean;
+  heartbeat_fresh: boolean;
+  hardware_armed: boolean;
 }
 
 export interface SensorDiagnostic {
@@ -60,6 +96,17 @@ export interface LiveState {
   device_id: string;
   source_mode: 'HARDWARE' | 'SIMULATION';
   operational_state: 'NORMAL' | 'MECHANICAL_FAULT' | 'SENSOR_FAULT' | 'CYBERATTACK' | 'COMM_FAILURE';
+  system_state?: string;
+  hardware_armed?: boolean;
+  genuine_fault_active?: boolean;
+  scenario_active?: boolean;
+  scenario_name?: string | null;
+  scenario_run_id?: string | null;
+  simulated_evidence?: Record<string, any> | null;
+  hardware_demo?: HardwareDemoStatus;
+  command_acknowledgement?: Record<string, any> | null;
+  db_persisted?: boolean;
+  db_error?: string | null;
   telemetry: TelemetryPayload;
   rpm_deviation: number;
   indicators: {
@@ -153,6 +200,8 @@ export interface IncidentItem {
   motor_stop_confirmed: boolean;
   recommended_action: string;
   resolution_status: string;
+  scenario_run_id?: string | null;
+  simulated_evidence?: Record<string, any> | null;
   ai_prediction?: Record<string, any>;
   shap_explanation?: Record<string, any>;
   deterministic_evidence?: Record<string, any>;
@@ -166,6 +215,8 @@ export interface ChartPoint {
   commanded_rpm: number;
   actual_rpm: number;
   temperature: number;
+  temperature_1?: number | null;
+  temperature_2?: number | null;
   vibration_rms: number;
   acceleration_x: number;
   acceleration_y: number;

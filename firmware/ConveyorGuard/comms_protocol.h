@@ -2,24 +2,31 @@
 #define CONVEYORGUARD_COMMS_PROTOCOL_H
 
 #include <Arduino.h>
+#include <mbedtls/md.h>
 #include "config.h"
 #include "sensors.h"
 #include "motor_protection.h"
 
-// Lightweight zero-external-dependency JSON line parser & emitter for ESP32 serial.
-// Newline-delimited JSON protocol for telemetry and validated control commands.
+// Structured newline-delimited JSON parser & emitter for ESP32 serial (115200 baud).
+// Validates device_id, auth_token, anti-replay cmd_id + seq, expiry, and optional HMAC-SHA256.
+
+struct ParsedJsonKv {
+  String key;
+  String val;
+  bool isString = false;
+  bool isNull = false;
+};
 
 class CommsProtocol {
 public:
-  CommsProtocol() : _authToken(DEFAULT_AUTH_TOKEN) {}
-
-  void setAuthToken(const String& token) {
-    if (token.length() > 4) _authToken = token;
-  }
+  CommsProtocol()
+    : _authToken(DEFAULT_AUTH_TOKEN),
+      _hmacSecret(DEFAULT_HMAC_SECRET) {}
 
   void sendTelemetry(const SensorManager& sensors, const MotorProtectionController& motor) {
     const SensorTelemetry& d = sensors.getData();
     const IndicatorStates& ind = motor.getIndicators();
+    SystemState sysState = motor.getSystemState();
     _telemetrySeq++;
 
     Serial.print("{\"type\":\"telemetry\"");
@@ -28,27 +35,64 @@ public:
     Serial.print(",\"uptime_ms\":"); Serial.print(millis());
     Serial.print(",\"commanded_rpm\":"); Serial.print(motor.getCommandedRpm(), 1);
     Serial.print(",\"actual_rpm\":"); Serial.print(d.actualRpm, 1);
-    Serial.print(",\"temperature\":"); Serial.print(d.temperatureC, 2);
+    Serial.print(",\"motor_current\":null");
+    Serial.print(",\"motor_voltage\":null");
+    Serial.print(",\"motor_power\":null");
+
+    Serial.print(",\"temperature\":"); printFloatOrNull(d.temperatureC, 2);
+    Serial.print(",\"temperature_1\":"); printFloatOrNull(d.temperature1C, 2);
+    Serial.print(",\"temperature_2\":"); printFloatOrNull(d.temperature2C, 2);
+    Serial.print(",\"temperature_difference\":"); printFloatOrNull(d.tempDiffC, 2);
+    Serial.print(",\"temperature_1_status\":\""); Serial.print(sensorStatusStr(d.temp1Status)); Serial.print("\"");
+    Serial.print(",\"temperature_2_status\":\""); Serial.print(sensorStatusStr(d.temp2Status)); Serial.print("\"");
+    Serial.print(",\"ds18b20_1_rom\":\""); Serial.print(d.rom1Hex); Serial.print("\"");
+    Serial.print(",\"ds18b20_2_rom\":\""); Serial.print(d.rom2Hex); Serial.print("\"");
+
     Serial.print(",\"vibration_rms\":"); Serial.print(d.vibrationRms, 3);
     Serial.print(",\"acceleration_x\":"); Serial.print(d.accelX, 3);
     Serial.print(",\"acceleration_y\":"); Serial.print(d.accelY, 3);
     Serial.print(",\"acceleration_z\":"); Serial.print(d.accelZ, 3);
+    Serial.print(",\"mpu_who_am_i\":\"0x");
+    if (d.mpuWhoAmI < 16) Serial.print("0");
+    Serial.print(d.mpuWhoAmI, HEX);
+    Serial.print("\"");
+
     Serial.print(",\"pwm_duty\":"); Serial.print(motor.getPwmDutyPct());
-    Serial.print(",\"motor_status\":\""); Serial.print(motorStateStr(motor.getMotorState())); Serial.print("\"");
+    Serial.print(",\"motor_status\":\""); Serial.print(motorStateStr(sysState, motor.getCommandedRpm())); Serial.print("\"");
+    Serial.print(",\"system_state\":\""); Serial.print(systemStateStr(sysState)); Serial.print("\"");
+    Serial.print(",\"hardware_armed\":"); Serial.print(motor.isHardwareArmed() ? "true" : "false");
+
     Serial.print(",\"sensor_health\":{");
-    Serial.print("\"MPU6050\":\""); Serial.print(sensorStatusStr(d.mpu6050Status)); Serial.print("\",");
+    Serial.print("\"MPU6050\":\""); Serial.print(sensorStatusStr(d.mpu6500Status)); Serial.print("\",");
+    Serial.print("\"MPU6500\":\""); Serial.print(sensorStatusStr(d.mpu6500Status)); Serial.print("\",");
     Serial.print("\"DS18B20\":\""); Serial.print(sensorStatusStr(d.ds18b20Status)); Serial.print("\",");
+    Serial.print("\"DS18B20_1\":\""); Serial.print(sensorStatusStr(d.temp1Status)); Serial.print("\",");
+    Serial.print("\"DS18B20_2\":\""); Serial.print(sensorStatusStr(d.temp2Status)); Serial.print("\",");
     Serial.print("\"A3144\":\""); Serial.print(sensorStatusStr(d.hallStatus)); Serial.print("\"");
     Serial.print("}");
+
     Serial.print(",\"indicators\":{");
     Serial.print("\"green_run\":"); Serial.print(ind.greenRun ? "true" : "false"); Serial.print(",");
     Serial.print("\"red_stop\":"); Serial.print(ind.redStop ? "true" : "false"); Serial.print(",");
     Serial.print("\"yellow_alert\":"); Serial.print(ind.yellowAlert ? "true" : "false"); Serial.print(",");
     Serial.print("\"buzzer\":"); Serial.print(ind.buzzerOn ? "true" : "false");
     Serial.print("}");
+
     Serial.print(",\"fault_latched\":"); Serial.print(motor.isFaultLatched() ? "true" : "false");
+    Serial.print(",\"genuine_fault_active\":"); Serial.print(motor.isGenuineFaultActive() ? "true" : "false");
     Serial.print(",\"fault_reason\":\""); Serial.print(motor.getFaultReason()); Serial.print("\"");
     Serial.print(",\"heartbeat_age_ms\":"); Serial.print(motor.getHeartbeatAgeMs());
+    Serial.print(",\"buzzer_active_high\":"); Serial.print(motor.getThresholds().buzzerActiveHigh ? "true" : "false");
+
+    Serial.print(",\"active_scenario\":\""); Serial.print(motor.getActiveScenario()); Serial.print("\"");
+    Serial.print(",\"active_subtype\":\""); Serial.print(motor.getActiveSubtype()); Serial.print("\"");
+    Serial.print(",\"scenario_run_id\":\""); Serial.print(motor.getScenarioRunId()); Serial.print("\"");
+    Serial.print(",\"scenario_state\":\""); Serial.print(motor.getDemoStateStr()); Serial.print("\"");
+    Serial.print(",\"scenario_elapsed_ms\":"); Serial.print(motor.getScenarioElapsedMs());
+    Serial.print(",\"scenario_remaining_ms\":"); Serial.print(motor.getScenarioRemainingMs());
+
+    Serial.print(",\"last_ack_cmd_id\":\""); Serial.print(_lastAckCmdId); Serial.print("\"");
+    Serial.print(",\"last_ack_status\":\""); Serial.print(_lastAckStatus); Serial.print("\"");
     Serial.println("}");
   }
 
@@ -66,155 +110,423 @@ public:
           _rxBuffer += c;
         } else {
           _rxBuffer = "";
-          sendAck("unknown", "REJECTED", "COMMAND_TOO_LONG");
+          sendAck("unknown", "REJECTED", "COMMAND_TOO_LONG", motor);
         }
       }
     }
   }
 
 private:
+  static const int MAX_KV = 24;
   String _rxBuffer;
   String _authToken;
+  String _hmacSecret;
   uint32_t _telemetrySeq = 0;
   uint32_t _lastCmdSeq = 0;
+  String _seenCmdIds[CMD_REPLAY_CACHE_SIZE];
+  int _seenCmdWriteIdx = 0;
+  String _lastAckCmdId = "";
+  String _lastAckStatus = "NONE";
 
-  // Simple JSON string field extractor for flat command payloads
-  String extractJsonString(const String& json, const String& key) {
-    String pattern = "\"" + key + "\":\"";
-    int idx = json.indexOf(pattern);
-    if (idx < 0) return "";
-    int start = idx + pattern.length();
-    int end = json.indexOf("\"", start);
-    if (end < 0) return "";
-    return json.substring(start, end);
-  }
-
-  float extractJsonNumber(const String& json, const String& key, float fallback = -1.0f) {
-    String pattern = "\"" + key + "\":";
-    int idx = json.indexOf(pattern);
-    if (idx < 0) return fallback;
-    int start = idx + pattern.length();
-    while (start < (int)json.length() && json[start] == ' ') start++;
-    int end = start;
-    while (end < (int)json.length() &&
-           (isDigit(json[end]) || json[end] == '.' || json[end] == '-')) {
-      end++;
+  void printFloatOrNull(float val, int decimals) const {
+    if (isnan(val) || isinf(val)) {
+      Serial.print("null");
+    } else {
+      Serial.print(val, decimals);
     }
-    if (end == start) return fallback;
-    return json.substring(start, end).toFloat();
   }
 
-  void sendAck(const String& cmdId, const char* status, const String& detail) {
+  static bool constantTimeEquals(const String& a, const String& b) {
+    if (a.length() != b.length()) return false;
+    uint8_t diff = 0;
+    for (unsigned int i = 0; i < a.length(); i++) {
+      diff |= (uint8_t)(a[i] ^ b[i]);
+    }
+    return diff == 0;
+  }
+
+  bool isDuplicateCmdId(const String& cmdId) const {
+    for (int i = 0; i < CMD_REPLAY_CACHE_SIZE; i++) {
+      if (_seenCmdIds[i].length() > 0 && _seenCmdIds[i] == cmdId) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  void rememberCmdId(const String& cmdId) {
+    _seenCmdIds[_seenCmdWriteIdx] = cmdId;
+    _seenCmdWriteIdx = (_seenCmdWriteIdx + 1) % CMD_REPLAY_CACHE_SIZE;
+  }
+
+  // Strict top-level JSON object parser supporting quoted strings, escapes, numbers, booleans, and null.
+  bool parseJsonObject(const String& json, ParsedJsonKv* outKvs, int& outCount) {
+    outCount = 0;
+    int n = (int)json.length();
+    int pos = 0;
+    auto skipWs = [&]() {
+      while (pos < n && (json[pos] == ' ' || json[pos] == '\t' || json[pos] == '\r' || json[pos] == '\n')) {
+        pos++;
+      }
+    };
+    auto readQuoted = [&](String& out) -> bool {
+      if (pos >= n || json[pos] != '"') return false;
+      pos++;
+      out = "";
+      while (pos < n) {
+        char ch = json[pos++];
+        if (ch == '\\' && pos < n) {
+          char esc = json[pos++];
+          if (esc == '"' || esc == '\\' || esc == '/') out += esc;
+          else if (esc == 'n') out += '\n';
+          else if (esc == 't') out += '\t';
+          else out += esc;
+        } else if (ch == '"') {
+          return true;
+        } else {
+          out += ch;
+        }
+      }
+      return false;
+    };
+
+    skipWs();
+    if (pos >= n || json[pos] != '{') return false;
+    pos++;
+    skipWs();
+    if (pos < n && json[pos] == '}') return true;
+
+    while (pos < n) {
+      skipWs();
+      String key;
+      if (!readQuoted(key)) return false;
+      skipWs();
+      if (pos >= n || json[pos] != ':') return false;
+      pos++;
+      skipWs();
+      if (pos >= n) return false;
+
+      ParsedJsonKv kv;
+      kv.key = key;
+      if (json[pos] == '"') {
+        kv.isString = true;
+        if (!readQuoted(kv.val)) return false;
+      } else if (json[pos] == '{' || json[pos] == '[') {
+        char openCh = json[pos];
+        char closeCh = (openCh == '{') ? '}' : ']';
+        int depth = 0;
+        bool inStr = false;
+        int start = pos;
+        while (pos < n) {
+          char ch = json[pos++];
+          if (ch == '\\' && inStr && pos < n) { pos++; continue; }
+          if (ch == '"') inStr = !inStr;
+          else if (!inStr) {
+            if (ch == openCh) depth++;
+            else if (ch == closeCh) {
+              depth--;
+              if (depth == 0) break;
+            }
+          }
+        }
+        if (depth != 0) return false;
+        kv.val = json.substring(start, pos);
+      } else {
+        int start = pos;
+        while (pos < n && json[pos] != ',' && json[pos] != '}' &&
+               json[pos] != ' ' && json[pos] != '\t') {
+          pos++;
+        }
+        kv.val = json.substring(start, pos);
+        if (kv.val == "null") kv.isNull = true;
+      }
+
+      if (outCount < MAX_KV) {
+        outKvs[outCount++] = kv;
+      }
+      skipWs();
+      if (pos < n && json[pos] == ',') {
+        pos++;
+        continue;
+      }
+      if (pos < n && json[pos] == '}') {
+        return true;
+      }
+      return false;
+    }
+    return false;
+  }
+
+  static String getStr(const ParsedJsonKv* kvs, int count, const char* key, const char* fallback = "") {
+    for (int i = 0; i < count; i++) {
+      if (kvs[i].key == key && !kvs[i].isNull) return kvs[i].val;
+    }
+    return String(fallback);
+  }
+
+  static float getFloat(const ParsedJsonKv* kvs, int count, const char* key, float fallback = -1.0f) {
+    for (int i = 0; i < count; i++) {
+      if (kvs[i].key == key && !kvs[i].isNull && kvs[i].val.length() > 0) {
+        return kvs[i].val.toFloat();
+      }
+    }
+    return fallback;
+  }
+
+  static long getLong(const ParsedJsonKv* kvs, int count, const char* key, long fallback = -1L) {
+    for (int i = 0; i < count; i++) {
+      if (kvs[i].key == key && !kvs[i].isNull && kvs[i].val.length() > 0) {
+        return kvs[i].val.toInt();
+      }
+    }
+    return fallback;
+  }
+
+  static bool hasKey(const ParsedJsonKv* kvs, int count, const char* key) {
+    for (int i = 0; i < count; i++) {
+      if (kvs[i].key == key && !kvs[i].isNull) return true;
+    }
+    return false;
+  }
+
+  static bool getBool(const ParsedJsonKv* kvs, int count, const char* key, bool fallback = false) {
+    for (int i = 0; i < count; i++) {
+      if (kvs[i].key == key && !kvs[i].isNull) {
+        return (kvs[i].val == "true" || kvs[i].val == "1");
+      }
+    }
+    return fallback;
+  }
+
+  bool verifyHmacSignature(
+    const String& cmdId,
+    const String& cmd,
+    long seq,
+    const String& deviceId,
+    long expiresInMs,
+    const String& providedSigHex
+  ) const {
+    if (_hmacSecret.length() == 0 || providedSigHex.length() != 64) return false;
+    String msg = cmdId + ":" + cmd + ":" + String(seq) + ":" + deviceId + ":" + String(expiresInMs);
+
+    uint8_t digest[32];
+    mbedtls_md_context_t ctx;
+    mbedtls_md_init(&ctx);
+    const mbedtls_md_info_t* info = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
+    if (!info || mbedtls_md_setup(&ctx, info, 1) != 0) {
+      mbedtls_md_free(&ctx);
+      return false;
+    }
+    mbedtls_md_hmac_starts(&ctx, (const unsigned char*)_hmacSecret.c_str(), _hmacSecret.length());
+    mbedtls_md_hmac_update(&ctx, (const unsigned char*)msg.c_str(), msg.length());
+    mbedtls_md_hmac_finish(&ctx, digest);
+    mbedtls_md_free(&ctx);
+
+    static const char hex[] = "0123456789abcdef";
+    char expectedHex[65];
+    for (int i = 0; i < 32; i++) {
+      expectedHex[i * 2] = hex[(digest[i] >> 4) & 0x0F];
+      expectedHex[i * 2 + 1] = hex[digest[i] & 0x0F];
+    }
+    expectedHex[64] = '\0';
+
+    String lowerProvided = providedSigHex;
+    lowerProvided.toLowerCase();
+    return constantTimeEquals(String(expectedHex), lowerProvided);
+  }
+
+  void sendAck(
+    const String& cmdId,
+    const char* status,
+    const String& detail,
+    const MotorProtectionController& motor
+  ) {
+    _lastAckCmdId = cmdId;
+    _lastAckStatus = status;
+
     Serial.print("{\"type\":\"ack\"");
     Serial.print(",\"device_id\":\""); Serial.print(DEVICE_ID); Serial.print("\"");
     Serial.print(",\"cmd_id\":\""); Serial.print(cmdId); Serial.print("\"");
     Serial.print(",\"status\":\""); Serial.print(status); Serial.print("\"");
     Serial.print(",\"detail\":\""); Serial.print(detail); Serial.print("\"");
+    Serial.print(",\"system_state\":\""); Serial.print(systemStateStr(motor.getSystemState())); Serial.print("\"");
+    Serial.print(",\"scenario_state\":\""); Serial.print(motor.getDemoStateStr()); Serial.print("\"");
+    Serial.print(",\"fault_latched\":"); Serial.print(motor.isFaultLatched() ? "true" : "false");
     Serial.print(",\"uptime_ms\":"); Serial.print(millis());
     Serial.println("}");
   }
 
-  void processCommandLine(const String& line, SensorManager& sensors, MotorProtectionController& motor) {
-    String cmdId = extractJsonString(line, "cmd_id");
-    if (cmdId.length() == 0) cmdId = "none";
-
-    String cmd = extractJsonString(line, "cmd");
-    String token = extractJsonString(line, "auth_token");
-    long seq = (long)extractJsonNumber(line, "seq", -1.0f);
-
-    if (cmd.length() == 0) {
-      sendAck(cmdId, "REJECTED", "INVALID_COMMAND_FORMAT");
+  void processCommandLine(
+    const String& line,
+    SensorManager& sensors,
+    MotorProtectionController& motor
+  ) {
+    ParsedJsonKv kvs[MAX_KV];
+    int kvCount = 0;
+    if (!parseJsonObject(line, kvs, kvCount)) {
+      sendAck("none", "REJECTED", "MALFORMED_JSON", motor);
       return;
     }
 
-    // Validate authentication token on all control commands
-    if (token != _authToken) {
-      sendAck(cmdId, "REJECTED", "UNAUTHORIZED_TOKEN");
+    String cmdId = getStr(kvs, kvCount, "cmd_id", "");
+    String cmd = getStr(kvs, kvCount, "cmd", "");
+    String deviceId = getStr(kvs, kvCount, "device_id", DEVICE_ID);
+    String token = getStr(kvs, kvCount, "auth_token", "");
+    long seq = getLong(kvs, kvCount, "seq", -1L);
+    long ttlMs = getLong(kvs, kvCount, "ttl_ms", 10000L);
+    String hmacSig = getStr(kvs, kvCount, "hmac_signature", "");
+
+    if (cmdId.length() == 0 || cmd.length() == 0) {
+      sendAck(cmdId.length() ? cmdId : "none", "REJECTED", "MISSING_CMD_OR_CMD_ID", motor);
       return;
     }
 
-    // Anti-replay sequence check (when seq > 0 provided)
-    if (seq > 0) {
-      if ((uint32_t)seq <= _lastCmdSeq) {
-        sendAck(cmdId, "REJECTED", "REPLAY_OR_STALE_SEQUENCE");
-        return;
-      }
-      _lastCmdSeq = (uint32_t)seq;
+    if (deviceId != DEVICE_ID) {
+      sendAck(cmdId, "REJECTED", "DEVICE_ID_MISMATCH", motor);
+      return;
     }
 
-    // Validated message updates heartbeat
+    if (!constantTimeEquals(token, _authToken)) {
+      sendAck(cmdId, "REJECTED", "UNAUTHORIZED_TOKEN", motor);
+      return;
+    }
+
+    if (ttlMs <= 0 || ttlMs > 60000L) {
+      sendAck(cmdId, "REJECTED", "COMMAND_EXPIRED_OR_INVALID_TTL", motor);
+      return;
+    }
+
+    if (hmacSig.length() > 0 && !verifyHmacSignature(cmdId, cmd, seq, deviceId, ttlMs, hmacSig)) {
+      sendAck(cmdId, "REJECTED", "HMAC_SIGNATURE_MISMATCH", motor);
+      return;
+    }
+
+    if (isDuplicateCmdId(cmdId)) {
+      sendAck(cmdId, "REJECTED", "DUPLICATE_CMD_ID_REPLAY", motor);
+      return;
+    }
+
+    if (seq <= 0 || (uint32_t)seq <= _lastCmdSeq) {
+      sendAck(cmdId, "REJECTED", "REPLAY_OR_STALE_SEQUENCE", motor);
+      return;
+    }
+
+    _lastCmdSeq = (uint32_t)seq;
+    rememberCmdId(cmdId);
     motor.recordHeartbeat();
 
     if (cmd == "HEARTBEAT") {
       motor.setHeartbeatMonitoringEnabled(true);
-      sendAck(cmdId, "OK", "HEARTBEAT_ACK");
+      sendAck(cmdId, "OK", "HEARTBEAT_ACK", motor);
+      return;
+    }
+
+    if (cmd == "ARM_HARDWARE") {
+      bool armed = getBool(kvs, kvCount, "armed", true);
+      String reason;
+      if (motor.setArmed(armed, sensors, reason)) {
+        sendAck(cmdId, "OK", armed ? "HARDWARE_ARMED" : "HARDWARE_DISARMED", motor);
+      } else {
+        sendAck(cmdId, "REJECTED", reason, motor);
+      }
       return;
     }
 
     if (cmd == "START_MOTOR") {
-      float targetRpm = extractJsonNumber(line, "target_rpm", 100.0f);
+      float targetRpm = getFloat(kvs, kvCount, "target_rpm", 100.0f);
       String reason;
-      if (motor.startMotor(targetRpm, reason)) {
-        sendAck(cmdId, "OK", "MOTOR_STARTED");
+      if (motor.startMotor(targetRpm, sensors, reason)) {
+        sendAck(cmdId, "OK", "MOTOR_STARTED", motor);
       } else {
-        sendAck(cmdId, "REJECTED", reason);
+        sendAck(cmdId, "REJECTED", reason, motor);
       }
       return;
     }
 
     if (cmd == "STOP_MOTOR") {
       motor.stopMotor("COMMAND_STOP");
-      sendAck(cmdId, "OK", "MOTOR_STOPPED");
+      sendAck(cmdId, "OK", "MOTOR_STOPPED", motor);
       return;
     }
 
     if (cmd == "SET_SPEED") {
-      float targetRpm = extractJsonNumber(line, "target_rpm", -1.0f);
+      float targetRpm = getFloat(kvs, kvCount, "target_rpm", -1.0f);
       String reason;
       if (motor.setSpeed(targetRpm, reason)) {
-        sendAck(cmdId, "OK", "SPEED_UPDATED");
+        sendAck(cmdId, "OK", "SPEED_UPDATED", motor);
       } else {
-        sendAck(cmdId, "REJECTED", reason);
+        sendAck(cmdId, "REJECTED", reason, motor);
       }
       return;
     }
 
+    if (cmd == "START_DEMO") {
+      String runId = getStr(kvs, kvCount, "scenario_run_id", "");
+      String scenario = getStr(kvs, kvCount, "scenario", "");
+      String subtype = getStr(kvs, kvCount, "subtype", "");
+      float targetRpm = getFloat(kvs, kvCount, "target_rpm", 100.0f);
+      long durMs = getLong(kvs, kvCount, "duration_ms", (long)DEMO_DURATION_MS);
+      String reason;
+      if (motor.startDemo(runId, scenario, subtype, targetRpm, (uint32_t)durMs, sensors, reason)) {
+        sendAck(cmdId, "OK", "DEMO_STARTED", motor);
+      } else {
+        sendAck(cmdId, "REJECTED", reason, motor);
+      }
+      return;
+    }
+
+    if (cmd == "STOP_DEMO") {
+      motor.stopDemo("OPERATOR_STOP_DEMO");
+      sendAck(cmdId, "OK", "DEMO_STOPPED", motor);
+      return;
+    }
+
+    if (cmd == "QUERY_DEMO_STATE") {
+      sendAck(cmdId, "OK", "DEMO_STATE_REPORTED", motor);
+      return;
+    }
+
     if (cmd == "EMERGENCY_FAULT") {
-      String reason = extractJsonString(line, "reason");
-      if (reason.length() == 0) reason = "HOST_PROTECTION_TRIP";
-      motor.latchFault(reason);
-      sendAck(cmdId, "OK", "FAULT_LATCHED_MOTOR_STOPPED");
+      String reason = getStr(kvs, kvCount, "reason", "HOST_PROTECTION_TRIP");
+      bool genuine = getBool(kvs, kvCount, "genuine", true);
+      motor.latchFault(reason, genuine);
+      sendAck(cmdId, "OK", "FAULT_LATCHED_MOTOR_STOPPED", motor);
       return;
     }
 
     if (cmd == "RESET_FAULT") {
       String reason;
-      if (motor.resetFault(sensors.getData(), reason)) {
-        sendAck(cmdId, "OK", "FAULT_RESET_MOTOR_READY_STOPPED");
+      if (motor.resetFault(sensors, reason)) {
+        sendAck(cmdId, "OK", "FAULT_RESET_MOTOR_READY_STOPPED", motor);
       } else {
-        sendAck(cmdId, "REJECTED", reason);
+        sendAck(cmdId, "REJECTED", reason, motor);
       }
       return;
     }
 
     if (cmd == "SET_CALIBRATION") {
-      float ppr = extractJsonNumber(line, "pulses_per_rev", -1.0f);
+      float ppr = getFloat(kvs, kvCount, "pulses_per_rev", -1.0f);
       if (ppr >= 1.0f) {
         sensors.setPulsesPerRev((uint8_t)ppr);
       }
       ProtectionThresholds t = motor.getThresholds();
-      float limitTemp = extractJsonNumber(line, "limit_temp_c", -1.0f);
-      float limitVib = extractJsonNumber(line, "limit_vib_rms", -1.0f);
-      float limitRpm = extractJsonNumber(line, "limit_max_rpm", -1.0f);
+      float limitTemp = getFloat(kvs, kvCount, "limit_temp_c", -1.0f);
+      float limitVib = getFloat(kvs, kvCount, "limit_vib_rms", -1.0f);
+      float limitMaxRpm = getFloat(kvs, kvCount, "limit_max_rpm", -1.0f);
+      float limitMinRpm = getFloat(kvs, kvCount, "limit_min_rpm", -1.0f);
       if (limitTemp > 25.0f) t.maxTempC = limitTemp;
       if (limitVib > 0.2f) t.maxVibrationRms = limitVib;
-      if (limitRpm > 20.0f) t.maxRpm = limitRpm;
+      if (limitMaxRpm > 20.0f) t.maxRpm = limitMaxRpm;
+      if (limitMinRpm >= 5.0f && limitMinRpm < t.maxRpm) t.minRpm = limitMinRpm;
+      if (hasKey(kvs, kvCount, "buzzer_active_high")) {
+        t.buzzerActiveHigh = getBool(kvs, kvCount, "buzzer_active_high", DEFAULT_BUZZER_ACTIVE_HIGH);
+      }
       motor.updateThresholds(t);
-      sendAck(cmdId, "OK", "CALIBRATION_APPLIED");
+      sendAck(cmdId, "OK", "CALIBRATION_APPLIED", motor);
       return;
     }
 
-    sendAck(cmdId, "REJECTED", "COMMAND_NOT_ALLOWLISTED");
+    sendAck(cmdId, "REJECTED", "COMMAND_NOT_ALLOWLISTED", motor);
   }
 };
 

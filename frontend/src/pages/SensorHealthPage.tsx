@@ -5,9 +5,12 @@ import { LiveState } from '../types/conveyor';
 const HEADER_COLORS = ['bg-[#8BA3F8]', 'bg-[#F29F74]', 'bg-[#FCD36A]', 'bg-[#6BE08E]'];
 
 const FRIENDLY_NAMES: Record<string, string> = {
-  MPU6050: 'Shake & Vibration Sensor',
+  MPU6500: 'Shake & Vibration Sensor (MPU6500 · 0x68)',
+  MPU6050: 'Shake & Vibration Sensor (IMU)',
+  DS18B20_1: 'Motor Heat Probe #1 (DS18B20 · GPIO4)',
+  DS18B20_2: 'Motor Heat Probe #2 (DS18B20 · GPIO4)',
   DS18B20: 'Motor Heat Sensor (Temperature)',
-  A3144: 'Speed Sensor (Magnet RPM)',
+  A3144: 'Speed Sensor (A3144 Hall · GPIO32)',
 };
 
 export const SensorHealthPage: React.FC<{ liveState: LiveState | null }> = ({ liveState }) => {

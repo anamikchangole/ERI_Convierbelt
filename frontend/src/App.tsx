@@ -221,7 +221,7 @@ function AuthenticatedDashboard({
               onRefresh={refreshState}
             />
           )}
-          {activeTab === 'incidents' && <IncidentHistoryPage />}
+          {activeTab === 'incidents' && <IncidentHistoryPage onRefresh={refreshState} />}
           {activeTab === 'reports' && <ReportsPage />}
           {activeTab === 'settings' && <SettingsPage />}
         </main>

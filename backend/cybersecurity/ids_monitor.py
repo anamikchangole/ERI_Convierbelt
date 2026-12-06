@@ -49,6 +49,7 @@ class CyberSecurityMonitor:
         self._telemetry_timestamps: Deque[float] = deque(maxlen=200)
         self._seen_cmd_ids: Deque[str] = deque(maxlen=500)
         self._last_telemetry_rx: float = 0.0
+        self._db_hydrated: bool = False
 
     def reset(self) -> None:
         self._last_cmd_seq_by_session.clear()
@@ -57,6 +58,25 @@ class CyberSecurityMonitor:
         self._telemetry_timestamps.clear()
         self._seen_cmd_ids.clear()
         self._last_telemetry_rx = 0.0
+        self._db_hydrated = False
+
+    def hydrate_from_db(self, db: Any) -> None:
+        """Restore sequence watermarks and recent cmd_ids from MongoDB after backend restart."""
+        if db is None or self._db_hydrated:
+            return
+        try:
+            rows = list(db["command_logs"].find({"auth_verified": True}).sort("timestamp", -1).limit(200))
+            for r in rows:
+                cid = str(r.get("cmd_id") or "")
+                if cid and cid not in self._seen_cmd_ids:
+                    self._seen_cmd_ids.append(cid)
+                sess = str(r.get("session_id") or "default")
+                seq_val = int(r.get("sequence", 0) or 0)
+                if seq_val > self._last_cmd_seq_by_session.get(sess, 0):
+                    self._last_cmd_seq_by_session[sess] = seq_val
+            self._db_hydrated = True
+        except Exception:
+            pass
 
     @staticmethod
     def sign_command(cmd_id: str, cmd: str, seq: int, session_id: str) -> str:
@@ -78,6 +98,34 @@ class CyberSecurityMonitor:
         seq = payload.get("seq")
         signature = payload.get("hmac_signature")
         params = payload.get("params") or {}
+        expires_at = payload.get("expires_at")
+        issued_at = payload.get("issued_at")
+        ttl_ms = payload.get("ttl_ms")
+
+        # 0. Command expiry check (if timestamp / expiry bounds supplied)
+        if expires_at is not None and now > float(expires_at):
+            return SecurityVerdict(
+                detected=True,
+                attack_type="REPLAY_ATTEMPT",
+                classification="VERIFIED_SECURITY_VIOLATION",
+                severity="HIGH",
+                blocked=True,
+                description=f"Expired command '{cmd}' ({cmd_id}) rejected.",
+                evidence={"cmd_id": cmd_id, "cmd": cmd, "expires_at": expires_at, "now": now},
+                requires_shutdown=False,
+            )
+        if issued_at is not None and ttl_ms is not None:
+            if now > float(issued_at) + float(ttl_ms) / 1000.0:
+                return SecurityVerdict(
+                    detected=True,
+                    attack_type="REPLAY_ATTEMPT",
+                    classification="VERIFIED_SECURITY_VIOLATION",
+                    severity="HIGH",
+                    blocked=True,
+                    description=f"Command '{cmd}' ({cmd_id}) exceeded TTL ({ttl_ms} ms).",
+                    evidence={"cmd_id": cmd_id, "cmd": cmd, "issued_at": issued_at, "ttl_ms": ttl_ms},
+                    requires_shutdown=False,
+                )
 
         # 1. Rate limiting / Command Flooding check
         recent_cmds = [t for t in self._cmd_timestamps if now - t <= 1.0]

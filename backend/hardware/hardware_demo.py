@@ -183,14 +183,18 @@ class HardwareDemoCoordinator:
                 if not arm_ack.get("accepted"):
                     return arm_ack
 
-            # Validate RPM limits from DB calibration or config
+            # Validate RPM limits & configurable demo speed reduction from DB calibration or config
             min_rpm, max_rpm = settings.min_safe_rpm, settings.max_safe_rpm
+            speed_reduction = 0.65
             if db is not None:
                 try:
                     cal = db["calibration_settings"].find_one({"device_id": settings.device_id})
                     if cal:
                         min_rpm = float(cal.get("min_safe_rpm", min_rpm))
                         max_rpm = float(cal.get("max_safe_rpm", max_rpm))
+                        raw_sr = cal.get("demo_speed_reduction_factor")
+                        if raw_sr is not None:
+                            speed_reduction = max(0.30, min(0.90, float(raw_sr)))
                 except Exception:
                     pass
             if target_rpm < min_rpm or target_rpm > max_rpm:
@@ -206,6 +210,7 @@ class HardwareDemoCoordinator:
             sub = subtype or ("nominal_run" if sc == "NORMAL" else sc.lower())
 
             if sc == "MECHANICAL_FAULT":
+                bounded_demo_rpm = max(min_rpm, round(target_rpm * speed_reduction, 1))
                 sim_evidence = {
                     "kind": "SYNTHETIC_MECHANICAL_DEMO",
                     "scenario": sc,
@@ -213,10 +218,11 @@ class HardwareDemoCoordinator:
                     "affected_component": self._component_for_mech(sub),
                     "explanation": (
                         f"Bounded 4-second hardware demonstration of '{sub.replace('_', ' ')}'. "
-                        f"Motor speed reduced safely to ~65% while preserving genuine physical sensor telemetry."
+                        f"Motor speed reduced safely to ~{int(round(speed_reduction * 100))}% ({bounded_demo_rpm} RPM) while preserving genuine physical sensor telemetry."
                     ),
                     "injected_parameters": {
-                        "demo_speed_reduction_factor": 0.65,
+                        "demo_speed_reduction_factor": speed_reduction,
+                        "bounded_demo_target_rpm": bounded_demo_rpm,
                         "physical_jam_applied": False,
                     },
                 }

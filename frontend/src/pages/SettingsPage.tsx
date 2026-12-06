@@ -72,6 +72,7 @@ export const SettingsPage: React.FC = () => {
     max_safe_vibration_rms: 1.8,
     heartbeat_timeout_sec: 5.0,
     buzzer_active_high: true,
+    demo_speed_reduction_factor: 0.65,
     redundant_sensors_json: {
       ds18b20_count: 2,
       mpu6050_count: 1,
@@ -615,6 +616,22 @@ export const SettingsPage: React.FC = () => {
                           />
                         </td>
                         <td className="py-3 px-4 font-mono">PPR</td>
+                      </tr>
+                      <tr>
+                        <td className="py-3 px-4 font-mono font-semibold text-[#4F39F6] dark:text-indigo-400">DEMO_SPD_RED</td>
+                        <td className="py-3 px-4 font-semibold text-slate-900 dark:text-white">Bounded Mechanical Demo Speed Factor (0.30–0.90)</td>
+                        <td className="py-3 px-4">
+                          <input
+                            type="number"
+                            step="0.05"
+                            min="0.30"
+                            max="0.90"
+                            value={form.demo_speed_reduction_factor ?? 0.65}
+                            onChange={(e) => setForm({ ...form, demo_speed_reduction_factor: Number(e.target.value) })}
+                            className="w-28 bg-white dark:bg-black border border-slate-200 dark:border-zinc-700 px-2.5 py-1.5 rounded-lg font-mono text-xs font-bold text-slate-900 dark:text-white"
+                          />
+                        </td>
+                        <td className="py-3 px-4 font-mono">ratio</td>
                       </tr>
                     </tbody>
                   </table>

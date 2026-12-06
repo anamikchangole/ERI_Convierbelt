@@ -4,7 +4,7 @@ import { SectionGuide } from '../components/SectionGuide';
 import { api, authDownloadUrl } from '../services/api';
 import { IncidentItem } from '../types/conveyor';
 
-export const IncidentHistoryPage: React.FC = () => {
+export const IncidentHistoryPage: React.FC<{ onRefresh?: () => void }> = ({ onRefresh }) => {
   const [incidents, setIncidents] = useState<IncidentItem[]>([]);
   const [selected, setSelected] = useState<IncidentItem | null>(null);
   const [category, setCategory] = useState('');
@@ -29,7 +29,8 @@ export const IncidentHistoryPage: React.FC = () => {
 
   const handleResolve = async (incId: string) => {
     await api.resolveIncident(incId, 'RESOLVED', 'Verified and resolved via dashboard.');
-    load();
+    await load();
+    onRefresh?.();
   };
 
   const handleExport = async (incId: string, fmt: string) => {

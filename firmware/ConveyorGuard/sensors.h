@@ -2,6 +2,7 @@
 #define CONVEYORGUARD_SENSORS_H
 
 #include <Arduino.h>
+#include <Preferences.h>
 #include <Wire.h>
 #include <OneWire.h>
 #include <DallasTemperature.h>
@@ -50,6 +51,7 @@ struct SensorTelemetry {
   // A3144 Digital Hall Sensor (GPIO32 falling-edge ISR, 1 pulse/rev)
   float actualRpm = 0.0f;
   uint32_t pulseCount = 0;
+  bool hallOperationEstablished = false;
   SensorStatus hallStatus = SENSOR_HEALTHY;
 
   // Freshness timestamps
@@ -80,6 +82,16 @@ public:
   }
 
   uint8_t getPulsesPerRev() const { return _pulsesPerRev; }
+
+  void relearnDS18B20Roms() {
+    Preferences prefs;
+    prefs.begin("cg_roms", false);
+    prefs.clear();
+    prefs.end();
+    _hasRom1 = false;
+    _hasRom2 = false;
+    scanDS18B20Addresses();
+  }
 
   // Non-blocking periodic acquisition
   void update(float commandedRpm) {
@@ -233,14 +245,71 @@ private:
     uint8_t count = _ds18b20.getDeviceCount();
     _data.dsDeviceCount = count;
 
-    _hasRom1 = (count >= 1) && _ds18b20.getAddress(_rom1, 0);
-    _hasRom2 = (count >= 2) && _ds18b20.getAddress(_rom2, 1);
+    DeviceAddress found[2] = {{0}, {0}};
+    uint8_t validFound = 0;
+    for (uint8_t i = 0; i < min((uint8_t)2, count); i++) {
+      if (_ds18b20.getAddress(found[validFound], i)) {
+        validFound++;
+      }
+    }
+
+    // Load previously paired canonical 64-bit ROMs from NVS so probe #1 & #2 never swap on partial failure
+    DeviceAddress savedRom1 = {0};
+    DeviceAddress savedRom2 = {0};
+    bool hasSaved1 = false;
+    bool hasSaved2 = false;
+    Preferences prefs;
+    if (prefs.begin("cg_roms", false)) {
+      hasSaved1 = (prefs.getBytesLength("rom1") == 8) && (prefs.getBytes("rom1", savedRom1, 8) == 8);
+      hasSaved2 = (prefs.getBytesLength("rom2") == 8) && (prefs.getBytes("rom2", savedRom2, 8) == 8);
+
+      // Pair & persist sorted ROMs when both sensors are seen together for the first time
+      if ((!hasSaved1 || !hasSaved2) && validFound >= 2) {
+        if (memcmp(found[0], found[1], 8) > 0) {
+          DeviceAddress tmp;
+          memcpy(tmp, found[0], 8);
+          memcpy(found[0], found[1], 8);
+          memcpy(found[1], tmp, 8);
+        }
+        memcpy(savedRom1, found[0], 8);
+        memcpy(savedRom2, found[1], 8);
+        prefs.putBytes("rom1", savedRom1, 8);
+        prefs.putBytes("rom2", savedRom2, 8);
+        hasSaved1 = true;
+        hasSaved2 = true;
+      }
+      prefs.end();
+    }
+
+    _hasRom1 = false;
+    _hasRom2 = false;
+    if (hasSaved1 && hasSaved2) {
+      for (uint8_t i = 0; i < validFound; i++) {
+        if (memcmp(found[i], savedRom1, 8) == 0) {
+          memcpy(_rom1, found[i], 8);
+          _hasRom1 = true;
+        } else if (memcmp(found[i], savedRom2, 8) == 0) {
+          memcpy(_rom2, found[i], 8);
+          _hasRom2 = true;
+        }
+      }
+      if (!_hasRom1) formatRomHex(savedRom1, _data.rom1Hex);
+      if (!_hasRom2) formatRomHex(savedRom2, _data.rom2Hex);
+    } else {
+      if (validFound >= 2 && memcmp(found[0], found[1], 8) > 0) {
+        DeviceAddress tmp;
+        memcpy(tmp, found[0], 8);
+        memcpy(found[0], found[1], 8);
+        memcpy(found[1], tmp, 8);
+      }
+      if (validFound >= 1) { memcpy(_rom1, found[0], 8); _hasRom1 = true; }
+      if (validFound >= 2) { memcpy(_rom2, found[1], 8); _hasRom2 = true; }
+    }
 
     if (_hasRom1) {
       _ds18b20.setResolution(_rom1, 12);
       formatRomHex(_rom1, _data.rom1Hex);
     } else {
-      _data.rom1Hex[0] = '\0';
       _data.temp1Status = SENSOR_DISCONNECTED;
     }
 
@@ -248,7 +317,6 @@ private:
       _ds18b20.setResolution(_rom2, 12);
       formatRomHex(_rom2, _data.rom2Hex);
     } else {
-      _data.rom2Hex[0] = '\0';
       _data.temp2Status = SENSOR_DISCONNECTED;
     }
   }
@@ -446,6 +514,7 @@ private:
         if (_hallMissingStartMs == 0) _hallMissingStartMs = now;
         if (now - _hallMissingStartMs > 3000UL) {
           _data.hallStatus = SENSOR_STALE;
+          _data.hallOperationEstablished = false;
         }
       } else {
         _hallMissingStartMs = 0;
@@ -461,8 +530,12 @@ private:
           _data.actualRpm = 0.65f * _data.actualRpm + 0.35f * instantRpm;
         }
         _data.hallStatus = SENSOR_HEALTHY;
+        if (_data.pulseCount >= 2) {
+          _data.hallOperationEstablished = true;
+        }
       } else {
         _data.hallStatus = SENSOR_INVALID_DATA;
+        _data.hallOperationEstablished = false;
       }
     }
   }

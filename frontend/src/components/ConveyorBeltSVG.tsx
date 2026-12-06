@@ -103,15 +103,19 @@ export const ConveyorBeltSVG: React.FC<ConveyorBeltSVGProps> = ({ liveState }) =
             className={
               !hasData
                 ? 'pill-slate'
-                : stopConf.physical_stop_confirmed
+                : stopConf.verified_physical_stop || stopConf.physical_stop_confirmed
                 ? 'pill-green'
+                : stopConf.motor_output_disabled && stopConf.zero_measured_rpm
+                ? 'pill-amber'
                 : 'pill-indigo'
             }
           >
             {!hasData
               ? 'Waiting for Data'
-              : stopConf.physical_stop_confirmed
-              ? 'Belt Fully Stopped (0 RPM)'
+              : stopConf.verified_physical_stop || stopConf.physical_stop_confirmed
+              ? 'Verified Stop (0 RPM · Hall OK)'
+              : stopConf.motor_output_disabled && stopConf.zero_measured_rpm
+              ? 'Output Disabled · 0 Measured (Hall Unverified)'
               : `Belt Moving (${actualRpm.toFixed(1)} RPM)`}
           </span>
         </div>

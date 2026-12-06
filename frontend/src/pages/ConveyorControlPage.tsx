@@ -152,10 +152,14 @@ export const ConveyorControlPage: React.FC<ConveyorControlPageProps> = ({
             </div>
             <div className="flex items-center justify-between pt-1 border-t border-slate-200/60 dark:border-zinc-800">
               <span className="text-slate-500 dark:text-zinc-400">
-                Stop Command vs Confirmed:{' '}
+                Stop State:{' '}
                 <strong className="font-mono text-slate-700 dark:text-zinc-200">
-                  {stopConf?.stop_command_issued ? 'Sent' : 'None'} /{' '}
-                  {stopConf?.physical_stop_confirmed ? 'Confirmed 0 RPM' : 'Moving'}
+                  {stopConf?.stop_command_issued ? 'Cmd Sent' : 'No Cmd'} ·{' '}
+                  {stopConf?.verified_physical_stop
+                    ? 'Verified Stop (0 RPM, Hall OK)'
+                    : stopConf?.motor_output_disabled && stopConf?.zero_measured_rpm
+                    ? 'Output OFF · 0 Measured (Hall Unverified)'
+                    : 'Running'}
                 </strong>
               </span>
               {!simActive && (

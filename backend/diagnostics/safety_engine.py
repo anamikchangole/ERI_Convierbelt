@@ -46,6 +46,7 @@ class SafetyEngine:
         self._last_normal_snapshot: Optional[Dict[str, Any]] = None
         self._sample_counter: int = 0
         self._last_synced_doc_key: Optional[str] = None
+        self._hall_verified_in_session: bool = False
         self.latest_state: Dict[str, Any] = {}
 
     def reload_models(self) -> None:
@@ -63,6 +64,7 @@ class SafetyEngine:
         self._last_normal_snapshot = None
         self._sample_counter = 0
         self._last_synced_doc_key = None
+        self._hall_verified_in_session = False
         self.latest_state = {}
 
     @staticmethod
@@ -83,6 +85,7 @@ class SafetyEngine:
         Handles server restarts and sensor documents inserted externally into MongoDB Atlas.
         Returns None cleanly when `sensor_readings` is empty (e.g., after zero reset).
         """
+        self.ids_monitor.hydrate_from_db(db)
         latest_doc = db["sensor_readings"].find_one(
             {},
             sort=[("_id", DESCENDING)],
@@ -264,7 +267,11 @@ class SafetyEngine:
             "hardware_connection": self.motor_controller.serial.get_status(),
             "stop_confirmation": {
                 "stop_command_issued": False,
-                "physical_stop_confirmed": actual_rpm <= 0.5,
+                "motor_output_disabled": motor_status in ("STOPPED", "FAULT_LATCHED") and int(latest_doc.get("pwm_duty", 0) or 0) == 0,
+                "zero_measured_rpm": actual_rpm <= 0.5,
+                "hall_sensor_verified": bool(latest_doc.get("hall_operation_established", False)),
+                "verified_physical_stop": (actual_rpm <= 0.5) and bool(latest_doc.get("hall_operation_established", False)),
+                "physical_stop_confirmed": (actual_rpm <= 0.5) and bool(latest_doc.get("hall_operation_established", False)),
             },
         }
         self._last_synced_doc_key = doc_key
@@ -333,13 +340,26 @@ class SafetyEngine:
             temp_roc = 0.0
 
         # Track hardware state ONLY when source_mode == HARDWARE
+        hall_health_str = str((telemetry.get("sensor_health") or {}).get("A3144", "HEALTHY"))
+        hall_pulses = int(telemetry.get("hall_pulse_count", 0) or 0)
+        act_rpm_num = float(telemetry.get("actual_rpm", 0.0) or 0.0)
+        if hall_health_str != "HEALTHY":
+            self._hall_verified_in_session = False
+        elif telemetry.get("hall_operation_established") is True or hall_pulses >= 2 or act_rpm_num > 1.0:
+            self._hall_verified_in_session = True
+
         if source_mode == "HARDWARE":
             self.motor_controller.update_observed_state(
                 fault_latched=bool(telemetry.get("fault_latched", False)),
-                actual_rpm=float(telemetry.get("actual_rpm", 0.0) or 0.0),
+                actual_rpm=act_rpm_num,
                 motor_status=str(telemetry.get("motor_status", "STOPPED")),
                 system_state=str(telemetry.get("system_state") or "STOPPED"),
                 hardware_armed=telemetry.get("armed"),
+                pwm_duty=int(telemetry.get("pwm_duty", 0) or 0),
+                commanded_rpm=float(telemetry.get("commanded_rpm", 0.0) or 0.0),
+                hall_operation_established=telemetry.get("hall_operation_established"),
+                hall_status=hall_health_str,
+                hall_pulse_count=hall_pulses,
             )
 
         default_cal = {
@@ -634,6 +654,8 @@ class SafetyEngine:
                     "acceleration_y": float(telemetry.get("acceleration_y", 0.0) or 0.0),
                     "acceleration_z": float(telemetry.get("acceleration_z", 9.81) or 9.81),
                     "pwm_duty": int(telemetry.get("pwm_duty", 0) or 0),
+                    "hall_pulse_count": hall_pulses,
+                    "hall_operation_established": self._hall_verified_in_session and (hall_health_str == "HEALTHY"),
                     "motor_status": str(telemetry.get("motor_status", "STOPPED")),
                     "system_state": str(telemetry.get("system_state") or "STOPPED"),
                     "fault_latched": bool(telemetry.get("fault_latched", False)),
@@ -792,7 +814,13 @@ class SafetyEngine:
                             "is_active": True,
                         }
                     )
-                    motor_stop_confirmed = float(telemetry.get("actual_rpm", 0.0) or 0.0) <= 0.5
+                    motor_stop_confirmed = (
+                        str(telemetry.get("motor_status", "STOPPED")) in ("STOPPED", "FAULT_LATCHED")
+                        and int(telemetry.get("pwm_duty", 0) or 0) == 0
+                        and float(telemetry.get("actual_rpm", 0.0) or 0.0) <= 0.5
+                        and self._hall_verified_in_session
+                        and str((telemetry.get("sensor_health") or {}).get("A3144", "HEALTHY")) == "HEALTHY"
+                    )
                     ai_payload = {
                         "predicted_label": ml_result["predicted_label"],
                         "predicted_category": ml_result["predicted_category"],
@@ -934,7 +962,29 @@ class SafetyEngine:
             "hardware_connection": self.motor_controller.serial.get_status(),
             "stop_confirmation": {
                 "stop_command_issued": stop_issued or (self.motor_controller.stop_command_issued_at is not None),
-                "physical_stop_confirmed": float(telemetry.get("actual_rpm", 0.0) or 0.0) <= 0.5,
+                "motor_output_disabled": (
+                    str(telemetry.get("motor_status", "STOPPED")) in ("STOPPED", "FAULT_LATCHED")
+                    and int(telemetry.get("pwm_duty", 0) or 0) == 0
+                    and float(telemetry.get("commanded_rpm", 0.0) or 0.0) <= 0.5
+                ),
+                "zero_measured_rpm": float(telemetry.get("actual_rpm", 0.0) or 0.0) <= 0.5,
+                "hall_sensor_verified": self._hall_verified_in_session and (
+                    str((telemetry.get("sensor_health") or {}).get("A3144", "HEALTHY")) == "HEALTHY"
+                ),
+                "verified_physical_stop": (
+                    str(telemetry.get("motor_status", "STOPPED")) in ("STOPPED", "FAULT_LATCHED")
+                    and int(telemetry.get("pwm_duty", 0) or 0) == 0
+                    and float(telemetry.get("actual_rpm", 0.0) or 0.0) <= 0.5
+                    and self._hall_verified_in_session
+                    and str((telemetry.get("sensor_health") or {}).get("A3144", "HEALTHY")) == "HEALTHY"
+                ),
+                "physical_stop_confirmed": (
+                    str(telemetry.get("motor_status", "STOPPED")) in ("STOPPED", "FAULT_LATCHED")
+                    and int(telemetry.get("pwm_duty", 0) or 0) == 0
+                    and float(telemetry.get("actual_rpm", 0.0) or 0.0) <= 0.5
+                    and self._hall_verified_in_session
+                    and str((telemetry.get("sensor_health") or {}).get("A3144", "HEALTHY")) == "HEALTHY"
+                ),
             },
         }
         return self.latest_state

@@ -30,7 +30,11 @@ class MotorController:
         self.session_id = "OP-SESSION-LOCAL"
         self.last_ack: Optional[Dict[str, Any]] = None
         self.stop_command_issued_at: Optional[float] = None
-        self.physical_stop_confirmed: bool = True
+        self.physical_stop_confirmed: bool = False
+        self.motor_output_disabled: bool = True
+        self.zero_measured_rpm: bool = True
+        self.hall_operation_established: bool = False
+        self.hall_sensor_verified: bool = False
         self.physical_stop_confirmed_at: Optional[float] = None
         self.last_known_fault_latched: bool = False
         self.last_known_actual_rpm: float = 0.0
@@ -44,6 +48,11 @@ class MotorController:
         motor_status: str,
         system_state: Optional[str] = None,
         hardware_armed: Optional[bool] = None,
+        pwm_duty: int = 0,
+        commanded_rpm: float = 0.0,
+        hall_operation_established: Optional[bool] = None,
+        hall_status: str = "HEALTHY",
+        hall_pulse_count: int = 0,
     ) -> None:
         self.last_known_fault_latched = fault_latched
         self.last_known_actual_rpm = actual_rpm
@@ -51,12 +60,26 @@ class MotorController:
             self.last_known_system_state = system_state
         if hardware_armed is not None:
             self.last_known_armed = hardware_armed
+
+        if hall_status != "HEALTHY":
+            self.hall_operation_established = False
+        elif hall_operation_established is True or hall_pulse_count >= 2 or (actual_rpm > 1.0 and hall_status == "HEALTHY"):
+            self.hall_operation_established = True
+        elif hall_operation_established is False and hall_pulse_count < 2 and actual_rpm <= 1.0:
+            self.hall_operation_established = False
+
+        self.motor_output_disabled = (motor_status in ("STOPPED", "FAULT_LATCHED")) and pwm_duty == 0 and commanded_rpm <= 0.5
+        self.zero_measured_rpm = actual_rpm <= 0.5
+        self.hall_sensor_verified = self.hall_operation_established and (hall_status == "HEALTHY")
+
         if motor_status == "RUNNING" and actual_rpm > 1.0:
             self.physical_stop_confirmed = False
-        elif actual_rpm <= 0.5 and motor_status in ("STOPPED", "FAULT_LATCHED"):
+        elif self.motor_output_disabled and self.zero_measured_rpm and self.hall_sensor_verified:
             if not self.physical_stop_confirmed:
                 self.physical_stop_confirmed = True
                 self.physical_stop_confirmed_at = time.time()
+        else:
+            self.physical_stop_confirmed = False
 
     def validate_and_execute(
         self,
@@ -99,7 +122,9 @@ class MotorController:
 
         if cmd in ("STOP_MOTOR", "EMERGENCY_FAULT", "STOP_DEMO"):
             self.stop_command_issued_at = time.time()
-            self.physical_stop_confirmed = self.last_known_actual_rpm <= 0.5
+            self.physical_stop_confirmed = (
+                self.last_known_actual_rpm <= 0.5 and self.hall_sensor_verified
+            )
 
         ack = self.serial.send_command(cmd=cmd, params=params, auth_token=auth_token)
         self.last_ack = ack

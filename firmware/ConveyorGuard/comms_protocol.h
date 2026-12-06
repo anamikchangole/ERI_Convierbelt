@@ -2,13 +2,14 @@
 #define CONVEYORGUARD_COMMS_PROTOCOL_H
 
 #include <Arduino.h>
+#include <Preferences.h>
 #include <mbedtls/md.h>
 #include "config.h"
 #include "sensors.h"
 #include "motor_protection.h"
 
 // Structured newline-delimited JSON parser & emitter for ESP32 serial (115200 baud).
-// Validates device_id, auth_token, anti-replay cmd_id + seq, expiry, and optional HMAC-SHA256.
+// Validates device_id, auth_token, anti-replay boot_epoch + cmd_id + seq, expiry, and mandatory HMAC-SHA256.
 
 struct ParsedJsonKv {
   String key;
@@ -22,6 +23,20 @@ public:
   CommsProtocol()
     : _authToken(DEFAULT_AUTH_TOKEN),
       _hmacSecret(DEFAULT_HMAC_SECRET) {}
+
+  void begin() {
+    Preferences prefs;
+    if (prefs.begin("cg_sec", false)) {
+      _bootEpoch = prefs.getUInt("epoch", 0) + 1;
+      prefs.putUInt("epoch", _bootEpoch);
+      prefs.end();
+    } else {
+      _bootEpoch = 1;
+    }
+  }
+
+  uint32_t getBootEpoch() const { return _bootEpoch; }
+  uint32_t getLastCmdSeq() const { return _lastCmdSeq; }
 
   void sendTelemetry(const SensorManager& sensors, const MotorProtectionController& motor) {
     const SensorTelemetry& d = sensors.getData();
@@ -58,6 +73,8 @@ public:
     Serial.print("\"");
 
     Serial.print(",\"pwm_duty\":"); Serial.print(motor.getPwmDutyPct());
+    Serial.print(",\"hall_pulse_count\":"); Serial.print(d.pulseCount);
+    Serial.print(",\"hall_operation_established\":"); Serial.print(d.hallOperationEstablished ? "true" : "false");
     Serial.print(",\"motor_status\":\""); Serial.print(motorStateStr(sysState, motor.getCommandedRpm())); Serial.print("\"");
     Serial.print(",\"system_state\":\""); Serial.print(systemStateStr(sysState)); Serial.print("\"");
     Serial.print(",\"hardware_armed\":"); Serial.print(motor.isHardwareArmed() ? "true" : "false");
@@ -82,6 +99,9 @@ public:
     Serial.print(",\"genuine_fault_active\":"); Serial.print(motor.isGenuineFaultActive() ? "true" : "false");
     Serial.print(",\"fault_reason\":\""); Serial.print(motor.getFaultReason()); Serial.print("\"");
     Serial.print(",\"heartbeat_age_ms\":"); Serial.print(motor.getHeartbeatAgeMs());
+    Serial.print(",\"boot_epoch\":"); Serial.print(_bootEpoch);
+    Serial.print(",\"last_cmd_seq\":"); Serial.print(_lastCmdSeq);
+    Serial.print(",\"demo_speed_reduction_factor\":"); Serial.print(motor.getThresholds().demoSpeedReductionFactor, 2);
     Serial.print(",\"buzzer_active_high\":"); Serial.print(motor.getThresholds().buzzerActiveHigh ? "true" : "false");
 
     Serial.print(",\"active_scenario\":\""); Serial.print(motor.getActiveScenario()); Serial.print("\"");
@@ -122,6 +142,7 @@ private:
   String _authToken;
   String _hmacSecret;
   uint32_t _telemetrySeq = 0;
+  uint32_t _bootEpoch = 1;
   uint32_t _lastCmdSeq = 0;
   String _seenCmdIds[CMD_REPLAY_CACHE_SIZE];
   int _seenCmdWriteIdx = 0;
@@ -304,10 +325,13 @@ private:
     long seq,
     const String& deviceId,
     long expiresInMs,
+    long bootEpoch,
+    long espDeadlineMs,
     const String& providedSigHex
   ) const {
     if (_hmacSecret.length() == 0 || providedSigHex.length() != 64) return false;
-    String msg = cmdId + ":" + cmd + ":" + String(seq) + ":" + deviceId + ":" + String(expiresInMs);
+    String msg = cmdId + ":" + cmd + ":" + String(seq) + ":" + deviceId + ":" +
+                 String(expiresInMs) + ":" + String(bootEpoch) + ":" + String(espDeadlineMs);
 
     uint8_t digest[32];
     mbedtls_md_context_t ctx;
@@ -351,6 +375,8 @@ private:
     Serial.print(",\"detail\":\""); Serial.print(detail); Serial.print("\"");
     Serial.print(",\"system_state\":\""); Serial.print(systemStateStr(motor.getSystemState())); Serial.print("\"");
     Serial.print(",\"scenario_state\":\""); Serial.print(motor.getDemoStateStr()); Serial.print("\"");
+    Serial.print(",\"boot_epoch\":"); Serial.print(_bootEpoch);
+    Serial.print(",\"last_cmd_seq\":"); Serial.print(_lastCmdSeq);
     Serial.print(",\"fault_latched\":"); Serial.print(motor.isFaultLatched() ? "true" : "false");
     Serial.print(",\"uptime_ms\":"); Serial.print(millis());
     Serial.println("}");
@@ -374,6 +400,8 @@ private:
     String token = getStr(kvs, kvCount, "auth_token", "");
     long seq = getLong(kvs, kvCount, "seq", -1L);
     long ttlMs = getLong(kvs, kvCount, "ttl_ms", 10000L);
+    long cmdBootEpoch = getLong(kvs, kvCount, "boot_epoch", 0L);
+    long espDeadlineMs = getLong(kvs, kvCount, "esp_deadline_ms", 0L);
     String hmacSig = getStr(kvs, kvCount, "hmac_signature", "");
 
     if (cmdId.length() == 0 || cmd.length() == 0) {
@@ -396,8 +424,19 @@ private:
       return;
     }
 
-    if (hmacSig.length() > 0 && !verifyHmacSignature(cmdId, cmd, seq, deviceId, ttlMs, hmacSig)) {
-      sendAck(cmdId, "REJECTED", "HMAC_SIGNATURE_MISMATCH", motor);
+    if (espDeadlineMs > 0 && (long)millis() > espDeadlineMs) {
+      sendAck(cmdId, "REJECTED", "COMMAND_EXPIRED_DEADLINE", motor);
+      return;
+    }
+
+    if (hmacSig.length() != 64 ||
+        !verifyHmacSignature(cmdId, cmd, seq, deviceId, ttlMs, cmdBootEpoch, espDeadlineMs, hmacSig)) {
+      sendAck(cmdId, "REJECTED", hmacSig.length() == 0 ? "MISSING_HMAC_SIGNATURE" : "HMAC_SIGNATURE_MISMATCH", motor);
+      return;
+    }
+
+    if (cmdBootEpoch > 0 && (uint32_t)cmdBootEpoch != _bootEpoch) {
+      sendAck(cmdId, "REJECTED", "STALE_BOOT_EPOCH_REPLAY", motor);
       return;
     }
 
@@ -520,6 +559,13 @@ private:
       if (limitMinRpm >= 5.0f && limitMinRpm < t.maxRpm) t.minRpm = limitMinRpm;
       if (hasKey(kvs, kvCount, "buzzer_active_high")) {
         t.buzzerActiveHigh = getBool(kvs, kvCount, "buzzer_active_high", DEFAULT_BUZZER_ACTIVE_HIGH);
+      }
+      float speedRed = getFloat(kvs, kvCount, "demo_speed_reduction_factor", -1.0f);
+      if (speedRed >= 0.30f && speedRed <= 0.90f) {
+        t.demoSpeedReductionFactor = speedRed;
+      }
+      if (hasKey(kvs, kvCount, "relearn_roms") && getBool(kvs, kvCount, "relearn_roms", false)) {
+        sensors.relearnDS18B20Roms();
       }
       motor.updateThresholds(t);
       sendAck(cmdId, "OK", "CALIBRATION_APPLIED", motor);

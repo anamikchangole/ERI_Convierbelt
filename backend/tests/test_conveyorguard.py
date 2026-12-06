@@ -23,6 +23,7 @@ from backend.simulation.simulator import SimulationEngine
 
 @pytest.fixture(scope="module", autouse=True)
 def setup_env():
+    from backend.database.session import close_db
     orig_db = settings.mongo_db_name
     orig_enforce = settings.auth_enforce_api
     settings.mongo_db_name = "conveyorguard_test"
@@ -30,8 +31,11 @@ def setup_env():
     init_db()
     if not (settings.trained_models_dir / "rf_model.joblib").exists():
         train_models(force_regenerate=False)
-    yield
+    with patch("backend.main.close_db"):
+        yield
+    close_db()
     get_mongo_client().drop_database("conveyorguard_test")
+    close_db()
     settings.mongo_db_name = orig_db
     settings.auth_enforce_api = orig_enforce
 
@@ -626,6 +630,7 @@ def test_hw_demo_cyberattack_and_genuine_fault_override_and_edge_cases():
             assert dup_run["accepted"] is False
 
             # Genuine hardware fault during active demo aborts demo immediately & blocks recovery until cleared
+            runtime.safety_engine.ids_monitor._cmd_timestamps.clear()
             client.post("/api/telemetry/ingest", json=_hw_packet(commanded_rpm=0.0, actual_rpm=0.0, motor_status="STOPPED", system_state="READY", fault_latched=False))
             client.post("/api/hardware/arm", json={"armed": True})
             s_ov = client.post("/api/simulation/start", json={
@@ -635,7 +640,7 @@ def test_hw_demo_cyberattack_and_genuine_fault_override_and_edge_cases():
                 "params": {"commanded_rpm": 100.0},
                 "scenario_run_id": "RUN-OV-01",
             }).json()
-            assert s_ov["accepted"] is True
+            assert s_ov["accepted"] is True, f"s_ov failed: {s_ov}"
 
             t_genuine = client.post("/api/telemetry/ingest", json=_hw_packet(
                 temperature_1=85.0,  # Genuine DS18B20 #1 reset/fault!
@@ -711,6 +716,253 @@ def test_recovery_rejected_on_disconnected_stale_hb_and_backend_restart_sync():
             client.post("/api/simulation/stop", json={"mode": "HARDWARE_DEMO"})
             blocked_rec = client.patch(f"/api/incidents/{inc_id}/resolve", json={"resolution_status": "RESOLVED", "resolution_notes": "Resolve while stale"}).json()
             assert blocked_rec["hardware_demo_recovery"]["recovered"] is False
+            assert not any(c["cmd"] == "RESET_FAULT" for c in sent)
+    finally:
+        _teardown_mock_esp32()
+
+
+def test_serial_hmac_vectors_expiry_boot_epoch_and_replay_across_restarts():
+    # 1. Fixed known HMAC-SHA256 vector matching firmware/ConveyorGuard/comms_protocol.h exact layout
+    expected_vec = "feb81d608edab0229652cb183270d6f3950320032472d6657fe313a34c3445ab"
+    actual_vec = SerialManager.compute_serial_hmac(
+        cmd_id="CMD-VEC001",
+        cmd="START_MOTOR",
+        seq=7,
+        device_id="CONVEYOR-01",
+        ttl_ms=10000,
+        boot_epoch=2,
+        esp_deadline_ms=25000,
+        secret="vector-test-hmac-secret",
+    )
+    assert actual_vec == expected_vec
+
+    # 2. SerialManager serialization binds boot_epoch + esp_deadline_ms + HMAC cleanly
+    sm = SerialManager()
+    written_lines = []
+    mock_ser = MagicMock(is_open=True)
+    mock_ser.write.side_effect = lambda raw: written_lines.append(raw.decode("utf-8"))
+    sm._serial = mock_ser
+    sm._esp32_boot_epoch = 4
+    sm._last_esp_uptime_ms = 12000
+    sm._last_esp_uptime_sync_ts = time.monotonic()
+
+    sm.send_command("ARM_HARDWARE", params={"armed": True}, wait_for_ack=False)
+    assert len(written_lines) == 1
+    wire_pkt = json.loads(written_lines[0])
+    assert wire_pkt["boot_epoch"] == 4
+    assert wire_pkt["esp_deadline_ms"] >= 22000
+    assert wire_pkt["hmac_signature"] == SerialManager.compute_serial_hmac(
+        cmd_id=wire_pkt["cmd_id"],
+        cmd=wire_pkt["cmd"],
+        seq=wire_pkt["seq"],
+        device_id=wire_pkt["device_id"],
+        ttl_ms=wire_pkt["ttl_ms"],
+        boot_epoch=wire_pkt["boot_epoch"],
+        esp_deadline_ms=wire_pkt["esp_deadline_ms"],
+    )
+
+    # 3. Command expiry & duplicate cmd_id & restart replay protection in CyberSecurityMonitor
+    ids = CyberSecurityMonitor()
+    v_exp = ids.inspect_incoming_command({
+        "cmd_id": "CMD-EXP-1",
+        "cmd": "START_MOTOR",
+        "auth_token": settings.operator_session_token,
+        "session_id": "SESS-EXP",
+        "seq": 1,
+        "expires_at": time.time() - 5.0,
+        "params": {"target_rpm": 100},
+    })
+    assert v_exp.detected and v_exp.attack_type == "REPLAY_ATTEMPT"
+
+    v_ttl = ids.inspect_incoming_command({
+        "cmd_id": "CMD-TTL-1",
+        "cmd": "START_MOTOR",
+        "auth_token": settings.operator_session_token,
+        "session_id": "SESS-EXP",
+        "seq": 2,
+        "issued_at": time.time() - 20.0,
+        "ttl_ms": 5000,
+        "params": {"target_rpm": 100},
+    })
+    assert v_ttl.detected and v_ttl.attack_type == "REPLAY_ATTEMPT"
+
+    v_ok = ids.inspect_incoming_command({
+        "cmd_id": "CMD-DUP-1",
+        "cmd": "START_MOTOR",
+        "auth_token": settings.operator_session_token,
+        "session_id": "SESS-DUP",
+        "seq": 5,
+        "params": {"target_rpm": 100},
+    })
+    assert not v_ok.detected
+    v_dup = ids.inspect_incoming_command({
+        "cmd_id": "CMD-DUP-1",
+        "cmd": "START_MOTOR",
+        "auth_token": settings.operator_session_token,
+        "session_id": "SESS-DUP",
+        "seq": 6,
+        "params": {"target_rpm": 100},
+    })
+    assert v_dup.detected and v_dup.attack_type == "REPLAY_ATTEMPT"
+
+    # Simulated backend restart hydrates watermark from MongoDB command_logs
+    with TestClient(app) as client:
+        db = get_database()
+        db["command_logs"].delete_many({})
+        db["command_logs"].insert_one({
+            "cmd_id": "CMD-PERSISTED-42",
+            "session_id": "UI-OPERATOR-01",
+            "sequence": 42,
+            "auth_verified": True,
+            "timestamp": time.time(),
+        })
+        ids.reset()
+        ids.hydrate_from_db(db)
+        v_replayed = ids.inspect_incoming_command({
+            "cmd_id": "CMD-NEW-10",
+            "cmd": "START_MOTOR",
+            "auth_token": settings.operator_session_token,
+            "session_id": "UI-OPERATOR-01",
+            "seq": 40,
+            "params": {"target_rpm": 100},
+        })
+        assert v_replayed.detected and v_replayed.attack_type == "REPLAY_ATTEMPT"
+
+
+def test_safety_hall_stop_distinction_and_remote_arm_block_and_speed_bounds():
+    sent = _setup_mock_esp32(connected=True)
+    try:
+        with TestClient(app) as client:
+            client.post("/api/system/reset-all")
+
+            # 1. Zero RPM at cold boot WITHOUT established Hall pulses must NOT claim verified_physical_stop
+            boot_stop = client.post("/api/telemetry/ingest", json=_hw_packet(
+                commanded_rpm=0.0,
+                actual_rpm=0.0,
+                pwm_duty=0,
+                motor_status="STOPPED",
+                system_state="STOPPED",
+                hall_pulse_count=0,
+                hall_operation_established=False,
+            )).json()
+            sc = boot_stop["stop_confirmation"]
+            assert sc["motor_output_disabled"] is True
+            assert sc["zero_measured_rpm"] is True
+            assert sc["hall_sensor_verified"] is False
+            assert sc["verified_physical_stop"] is False
+
+            # 2. Running motor establishes Hall operation; subsequent stop DOES verify physical stop
+            client.post("/api/telemetry/ingest", json=_hw_packet(
+                commanded_rpm=100.0,
+                actual_rpm=98.0,
+                pwm_duty=55,
+                motor_status="RUNNING",
+                system_state="NORMAL_RUNNING",
+                hall_pulse_count=8,
+                hall_operation_established=True,
+            ))
+            real_stop = client.post("/api/telemetry/ingest", json=_hw_packet(
+                commanded_rpm=0.0,
+                actual_rpm=0.0,
+                pwm_duty=0,
+                motor_status="STOPPED",
+                system_state="READY",
+                hall_pulse_count=8,
+                hall_operation_established=True,
+            )).json()
+            assert real_stop["stop_confirmation"]["verified_physical_stop"] is True
+
+            # 3. Remote unauthorized user cannot arm hardware or start HARDWARE_DEMO
+            rem_arm = client.post(
+                "/api/hardware/arm",
+                json={"armed": True},
+                headers={"x-forwarded-for": "203.0.113.99"},
+            ).json()
+            assert rem_arm["accepted"] is False
+            assert rem_arm["blocked_by_ids"] is True
+
+            empty_tok_arm = client.post(
+                "/api/hardware/arm",
+                json={"armed": True, "auth_token": ""},
+            ).json()
+            assert empty_tok_arm["accepted"] is False
+            assert empty_tok_arm["blocked_by_ids"] is True
+
+            rem_demo = client.post(
+                "/api/simulation/start",
+                json={"mode": "HARDWARE_DEMO", "scenario": "NORMAL", "arm_hardware": True},
+                headers={"x-forwarded-for": "203.0.113.99"},
+            ).json()
+            assert rem_demo["accepted"] is False
+            assert rem_demo["blocked_by_ids"] is True
+            assert not any(c["cmd"] in ("ARM_HARDWARE", "START_DEMO") for c in sent)
+
+            # 4. Configurable speed reduction bounds validated and applied cleanly
+            cal_get = client.get("/api/calibration").json()
+            bad_cal = client.put("/api/calibration", json={**cal_get, "demo_speed_reduction_factor": 0.10})
+            assert bad_cal.status_code == 422
+
+            good_cal = client.put("/api/calibration", json={**cal_get, "demo_speed_reduction_factor": 0.50})
+            assert good_cal.status_code == 200
+
+            client.post("/api/hardware/arm", json={"armed": True})
+            mech_demo = client.post("/api/simulation/start", json={
+                "mode": "HARDWARE_DEMO",
+                "scenario": "MECHANICAL_FAULT",
+                "subtype": "motor_overload",
+                "params": {"commanded_rpm": 120.0},
+                "scenario_run_id": "RUN-SPD-01",
+            }).json()
+            assert mech_demo["accepted"] is True
+            assert mech_demo["demo"]["simulated_evidence"]["injected_parameters"]["demo_speed_reduction_factor"] == 0.5
+            assert mech_demo["demo"]["simulated_evidence"]["injected_parameters"]["bounded_demo_target_rpm"] == 60.0
+    finally:
+        _teardown_mock_esp32()
+
+
+def test_recovery_rejected_on_disconnected_genuine_sensor_fault_and_rejected_reset_ack():
+    # Case 1: Negative RESET_FAULT ACK from ESP32 keeps fault latched
+    sent = _setup_mock_esp32(connected=True, fault_latched_on_reset=True)
+    try:
+        with TestClient(app) as client:
+            client.post("/api/system/reset-all")
+            client.post("/api/telemetry/ingest", json=_hw_packet(commanded_rpm=0.0, actual_rpm=0.0, motor_status="STOPPED", system_state="READY", hall_pulse_count=5, hall_operation_established=True))
+            client.post("/api/hardware/arm", json={"armed": True})
+            client.post("/api/simulation/start", json={
+                "mode": "HARDWARE_DEMO",
+                "scenario": "CYBERATTACK",
+                "subtype": "unauthorized_command",
+                "params": {"commanded_rpm": 100.0},
+                "scenario_run_id": "RUN-RST-NEG",
+            })
+            t_c = client.post("/api/telemetry/ingest", json=_hw_packet(
+                motor_status="FAULT_LATCHED",
+                system_state="FAULT_LATCHED",
+                fault_latched=True,
+                fault_reason="DEMO_TIMER_LATCH",
+                actual_rpm=0.0,
+                commanded_rpm=0.0,
+            )).json()
+            inc_id = t_c["active_incident"]["incident_id"]
+            client.post("/api/simulation/stop", json={"mode": "HARDWARE_DEMO"})
+            rec_rej = client.patch(f"/api/incidents/{inc_id}/resolve", json={"resolution_status": "RESOLVED", "resolution_notes": "Attempt"}).json()
+            assert rec_rej["hardware_demo_recovery"]["recovered"] is False
+            assert "rejected" in rec_rej["hardware_demo_recovery"]["detail"].lower()
+            assert any(c["cmd"] == "RESET_FAULT" for c in sent)
+            assert not any(c["cmd"] == "START_MOTOR" for c in sent)
+
+            # Case 2: ESP32 disconnected blocks recovery completion
+            runtime.serial_manager._serial = None
+            rec_disc = client.post("/api/simulation/stop", json={"mode": "HARDWARE_DEMO"}).json()
+            assert rec_disc["recovered"] is False
+
+            # Case 3: Genuine physical DS18B20 fault active blocks RESET_FAULT dispatch completely
+            runtime.serial_manager._serial = MagicMock(is_open=True)
+            runtime.serial_manager._last_rx_time = time.time()
+            sent.clear()
+            client.post("/api/telemetry/ingest", json=_hw_packet(temperature_1=85.0, genuine_fault_active=True, fault_latched=True))
+            rec_gen = client.post("/api/simulation/stop", json={"mode": "HARDWARE_DEMO"}).json()
+            assert rec_gen["recovered"] is False
             assert not any(c["cmd"] == "RESET_FAULT" for c in sent)
     finally:
         _teardown_mock_esp32()

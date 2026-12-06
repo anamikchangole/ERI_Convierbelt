@@ -51,6 +51,9 @@ class SerialManager:
         self._ack_lock = threading.Lock()
         self._pending_acks: Dict[str, PendingAck] = {}
         self._cmd_seq: int = 0
+        self._esp32_boot_epoch: int = 0
+        self._last_esp_uptime_ms: int = 0
+        self._last_esp_uptime_sync_ts: float = 0.0
         self._last_rx_time: float = 0.0
         self._last_boot_time: Optional[float] = None
         self._last_ack: Optional[Dict[str, Any]] = None
@@ -189,6 +192,24 @@ class SerialManager:
         self._serial = None
         self._port = None
 
+    @staticmethod
+    def compute_serial_hmac(
+        cmd_id: str,
+        cmd: str,
+        seq: int,
+        device_id: str,
+        ttl_ms: int,
+        boot_epoch: int,
+        esp_deadline_ms: int,
+        secret: Optional[str] = None,
+    ) -> str:
+        """Compute HMAC-SHA256 hex digest matching ESP32 mbedtls comms_protocol.h."""
+        hmac_msg = (
+            f"{cmd_id}:{cmd}:{seq}:{device_id}:{ttl_ms}:{boot_epoch}:{esp_deadline_ms}"
+        ).encode("utf-8")
+        key = (secret if secret is not None else settings.command_hmac_secret).encode("utf-8")
+        return hmac.new(key, hmac_msg, hashlib.sha256).hexdigest()
+
     def send_command(
         self,
         cmd: str,
@@ -210,20 +231,34 @@ class SerialManager:
         cmd_id = f"CMD-{uuid.uuid4().hex[:10].upper()}"
         ttl_ms = 10000
         device_id = settings.device_id
-        hmac_msg = f"{cmd_id}:{cmd}:{self._cmd_seq}:{device_id}:{ttl_ms}".encode("utf-8")
-        hmac_sig = hmac.new(
-            settings.command_hmac_secret.encode("utf-8"),
-            hmac_msg,
-            hashlib.sha256,
-        ).hexdigest()
+        boot_epoch = self._esp32_boot_epoch
+        esp_deadline_ms = 0
+        if self._last_esp_uptime_ms > 0 and self._last_esp_uptime_sync_ts > 0:
+            est_esp_ms = self._last_esp_uptime_ms + int(
+                (time.monotonic() - self._last_esp_uptime_sync_ts) * 1000.0
+            )
+            esp_deadline_ms = est_esp_ms + ttl_ms
 
+        hmac_sig = self.compute_serial_hmac(
+            cmd_id=cmd_id,
+            cmd=cmd,
+            seq=self._cmd_seq,
+            device_id=device_id,
+            ttl_ms=ttl_ms,
+            boot_epoch=boot_epoch,
+            esp_deadline_ms=esp_deadline_ms,
+        )
+
+        effective_token = settings.operator_session_token if auth_token is None else auth_token
         payload: Dict[str, Any] = {
             "cmd_id": cmd_id,
             "device_id": device_id,
             "seq": self._cmd_seq,
             "cmd": cmd,
             "ttl_ms": ttl_ms,
-            "auth_token": auth_token or settings.operator_session_token,
+            "boot_epoch": boot_epoch,
+            "esp_deadline_ms": esp_deadline_ms,
+            "auth_token": effective_token,
             "hmac_signature": hmac_sig,
         }
         if params:
@@ -311,12 +346,21 @@ class SerialManager:
                             pending.latency_ms = (time.perf_counter() - pending.sent_at) * 1000.0
                             pending.event.set()
                 elif pkt_type == "boot":
-                    self._cmd_seq = 0
+                    self._esp32_boot_epoch = int(packet.get("boot_epoch", self._esp32_boot_epoch) or 0)
+                    self._cmd_seq = int(packet.get("last_cmd_seq", 0) or 0)
+                    self._last_esp_uptime_ms = 0
                     self._last_boot_time = self._last_rx_time
                     if self.on_boot:
                         self.on_boot(packet)
                 elif pkt_type == "telemetry":
                     self._rx_count += 1
+                    if "boot_epoch" in packet and packet.get("boot_epoch") is not None:
+                        self._esp32_boot_epoch = int(packet.get("boot_epoch") or 0)
+                    if "last_cmd_seq" in packet and packet.get("last_cmd_seq") is not None:
+                        self._cmd_seq = max(self._cmd_seq, int(packet.get("last_cmd_seq") or 0))
+                    if "uptime_ms" in packet and packet.get("uptime_ms") is not None:
+                        self._last_esp_uptime_ms = int(packet.get("uptime_ms") or 0)
+                        self._last_esp_uptime_sync_ts = time.monotonic()
                     packet["_received_at"] = self._last_rx_time
                     if self.on_telemetry:
                         self.on_telemetry(packet)

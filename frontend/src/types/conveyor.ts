@@ -178,6 +178,10 @@ export interface LiveState {
   };
   stop_confirmation: {
     stop_command_issued: boolean;
+    motor_output_disabled?: boolean;
+    zero_measured_rpm?: boolean;
+    hall_sensor_verified?: boolean;
+    verified_physical_stop?: boolean;
     physical_stop_confirmed: boolean;
   };
 }

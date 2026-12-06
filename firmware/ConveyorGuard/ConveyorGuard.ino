@@ -46,6 +46,7 @@ void setup() {
 
   // Initialize hardware motor protection FIRST so motor stays safely OFF at boot
   motorController.begin();
+  commsProtocol.begin();
 
   // Initialize sensors (MPU6500 @ 0x68, Dual DS18B20 @ GPIO4, A3144 Hall @ GPIO32)
   sensorManager.begin(DEFAULT_PULSES_PER_REV);
@@ -69,9 +70,13 @@ void setup() {
   Serial.print(DEVICE_ID);
   Serial.print("\",\"firmware\":\"");
   Serial.print(FIRMWARE_VERSION);
-  Serial.print("\",\"system_state\":\"");
+  Serial.print("\",\"boot_epoch\":");
+  Serial.print(commsProtocol.getBootEpoch());
+  Serial.print(",\"last_cmd_seq\":");
+  Serial.print(commsProtocol.getLastCmdSeq());
+  Serial.print(",\"system_state\":\"");
   Serial.print(systemStateStr(motorController.getSystemState()));
-  Serial.println("\",\"motor_status\":\"STOPPED\"}");
+  Serial.println("\",\"motor_status\":\"STOPPED\",\"hardware_armed\":false}");
 }
 
 void loop() {

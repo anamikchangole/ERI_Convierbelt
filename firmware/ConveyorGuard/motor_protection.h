@@ -46,6 +46,7 @@ struct ProtectionThresholds {
   uint32_t stallTimeoutMs = DEFAULT_STALL_TIMEOUT_MS;
   uint32_t heartbeatTimeoutMs = HEARTBEAT_TIMEOUT_MS;
   bool buzzerActiveHigh = DEFAULT_BUZZER_ACTIVE_HIGH;
+  float demoSpeedReductionFactor = DEFAULT_DEMO_SPEED_REDUCTION;
 };
 
 struct IndicatorStates {
@@ -274,8 +275,9 @@ public:
     _stallStartMs = 0;
 
     if (scenario == "MECHANICAL_FAULT") {
-      // Bounded safe speed reduction for unloaded prototype
-      float reducedRpm = max(_thresholds.minRpm, targetRpm * DEFAULT_DEMO_SPEED_REDUCTION);
+      // Bounded safe configurable speed reduction for unloaded prototype
+      float factor = constrain(_thresholds.demoSpeedReductionFactor, 0.30f, 0.90f);
+      float reducedRpm = constrain(targetRpm * factor, _thresholds.minRpm, _thresholds.maxRpm);
       _commandedRpm = reducedRpm;
       _pwmDutyPct = rpmToPwmPct(reducedRpm);
     } else {

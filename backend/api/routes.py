@@ -80,6 +80,8 @@ class CalibrationUpdateRequest(BaseModel):
     max_safe_vibration_rms: float = Field(gt=0.1, le=20.0)
     heartbeat_timeout_sec: float = Field(ge=1.0, le=60.0)
     buzzer_active_high: Optional[bool] = None
+    demo_speed_reduction_factor: Optional[float] = Field(default=None, ge=0.30, le=0.90)
+    relearn_roms: bool = False
     redundant_sensors_json: Dict[str, Any] = Field(default_factory=dict)
 
 
@@ -110,6 +112,8 @@ class TelemetryIngestRequest(BaseModel):
     acceleration_y: float = 0.0
     acceleration_z: float = 9.81
     pwm_duty: int = 0
+    hall_pulse_count: int = 0
+    hall_operation_established: Optional[bool] = None
     motor_status: Optional[str] = None
     system_state: Optional[str] = None
     armed: Optional[bool] = None
@@ -340,8 +344,54 @@ def disconnect_serial():
 
 
 @router.post("/hardware/arm")
-def arm_hardware(req: HardwareArmRequest, db: Database = Depends(get_db)):
-    token = req.auth_token or settings.operator_session_token
+def arm_hardware(req: HardwareArmRequest, request: Request, db: Database = Depends(get_db)):
+    # Enforce operator authorization: require valid Bearer JWT OR explicit local session token;
+    # unauthorized remote callers (or invalid auth_token) are blocked by IDS and logged.
+    client_host = request.client.host if request.client else ""
+    is_local_origin = client_host in ("127.0.0.1", "::1", "localhost", "testclient") and not request.headers.get("x-forwarded-for")
+    bearer = _extract_token(request.headers.get("authorization"), None)
+    has_valid_jwt = bool(bearer and verify_access_token(bearer))
+
+    if req.auth_token is not None:
+        token = req.auth_token
+    elif has_valid_jwt or is_local_origin:
+        token = settings.operator_session_token
+    else:
+        token = ""  # Unauthorized remote attempt without operator credentials
+
+    cmd_id = f"CMD-{uuid.uuid4().hex[:10].upper()}"
+    seq = runtime.next_seq()
+    verdict = runtime.safety_engine.ids_monitor.inspect_incoming_command({
+        "cmd_id": cmd_id,
+        "cmd": "ARM_HARDWARE",
+        "auth_token": token,
+        "session_id": "REMOTE-ARM" if not is_local_origin else "UI-OPERATOR-01",
+        "seq": seq,
+        "params": {"armed": req.armed},
+    })
+    if verdict.detected:
+        db["security_events"].insert_one({
+            "event_uid": f"SEC-{uuid.uuid4().hex[:8].upper()}",
+            "device_id": settings.device_id,
+            "timestamp": utcnow(),
+            "source_mode": "HARDWARE",
+            "attack_type": verdict.attack_type,
+            "classification": verdict.classification,
+            "severity": verdict.severity,
+            "blocked": True,
+            "source_actor": client_host or "UNKNOWN_REMOTE",
+            "description": f"Unauthorized hardware arming rejected: {verdict.description}",
+            "evidence_json": verdict.evidence,
+        })
+        return {
+            "accepted": False,
+            "blocked_by_ids": True,
+            "cmd_id": cmd_id,
+            "status": "BLOCKED_BY_IDS",
+            "detail": verdict.description,
+            "hardware_demo": runtime.hardware_demo.get_status(),
+        }
+
     res = runtime.hardware_demo.arm_hardware(
         armed=req.armed,
         latest_state=runtime.safety_engine.latest_state or None,
@@ -349,10 +399,10 @@ def arm_hardware(req: HardwareArmRequest, db: Database = Depends(get_db)):
     )
     db["command_logs"].insert_one(
         {
-            "cmd_id": res.get("cmd_id") or f"CMD-{uuid.uuid4().hex[:10].upper()}",
+            "cmd_id": res.get("cmd_id") or cmd_id,
             "device_id": settings.device_id,
             "session_id": "UI-OPERATOR-01",
-            "sequence": runtime.next_seq(),
+            "sequence": seq,
             "command": "ARM_HARDWARE",
             "params_json": {"armed": req.armed},
             "source_mode": "HARDWARE",
@@ -548,6 +598,8 @@ def ingest_telemetry(req: TelemetryIngestRequest):
         "acceleration_y": req.acceleration_y,
         "acceleration_z": req.acceleration_z,
         "pwm_duty": req.pwm_duty,
+        "hall_pulse_count": req.hall_pulse_count,
+        "hall_operation_established": req.hall_operation_established,
         "motor_status": motor_status,
         "system_state": req.system_state or ("RUNNING" if motor_status == "RUNNING" else "STOPPED"),
         "armed": req.armed,
@@ -1040,6 +1092,7 @@ def get_calibration(db: Database = Depends(get_db)):
         "max_safe_vibration_rms": cal["max_safe_vibration_rms"],
         "heartbeat_timeout_sec": cal["heartbeat_timeout_sec"],
         "buzzer_active_high": cal.get("buzzer_active_high", settings.buzzer_active_high),
+        "demo_speed_reduction_factor": cal.get("demo_speed_reduction_factor", 0.65),
         "redundant_sensors_json": cal.get("redundant_sensors_json") or {},
     }
 
@@ -1047,6 +1100,7 @@ def get_calibration(db: Database = Depends(get_db)):
 @router.put("/calibration")
 def update_calibration(req: CalibrationUpdateRequest, db: Database = Depends(get_db)):
     buzzer_high = req.buzzer_active_high if req.buzzer_active_high is not None else settings.buzzer_active_high
+    speed_reduction = req.demo_speed_reduction_factor if req.demo_speed_reduction_factor is not None else 0.65
     db["calibration_settings"].update_one(
         {"device_id": settings.device_id},
         {
@@ -1059,6 +1113,7 @@ def update_calibration(req: CalibrationUpdateRequest, db: Database = Depends(get
                 "max_safe_vibration_rms": req.max_safe_vibration_rms,
                 "heartbeat_timeout_sec": req.heartbeat_timeout_sec,
                 "buzzer_active_high": buzzer_high,
+                "demo_speed_reduction_factor": speed_reduction,
                 "redundant_sensors_json": req.redundant_sensors_json,
                 "updated_at": utcnow(),
             }
@@ -1076,6 +1131,8 @@ def update_calibration(req: CalibrationUpdateRequest, db: Database = Depends(get
                 "limit_vib_rms": req.max_safe_vibration_rms,
                 "limit_max_rpm": req.max_safe_rpm,
                 "buzzer_active_high": 1 if buzzer_high else 0,
+                "demo_speed_reduction_factor": speed_reduction,
+                "relearn_roms": req.relearn_roms,
             },
         )
     return {"status": "updated", "hardware_sync": hw_sync}
@@ -1091,9 +1148,50 @@ def simulation_status():
 
 
 @router.post("/simulation/start")
-def simulation_start(req: SimulationRequest, db: Database = Depends(get_db)):
+def simulation_start(req: SimulationRequest, request: Request, db: Database = Depends(get_db)):
     mode = (req.mode or "SIMULATION").upper()
     if mode == "HARDWARE_DEMO":
+        client_host = request.client.host if request.client else ""
+        is_local_origin = client_host in ("127.0.0.1", "::1", "localhost", "testclient") and not request.headers.get("x-forwarded-for")
+        bearer = _extract_token(request.headers.get("authorization"), None)
+        has_valid_jwt = bool(bearer and verify_access_token(bearer))
+        if req.auth_token is not None:
+            effective_token = req.auth_token
+        elif has_valid_jwt or is_local_origin:
+            effective_token = settings.operator_session_token
+        else:
+            effective_token = ""
+
+        verdict = runtime.safety_engine.ids_monitor.inspect_incoming_command({
+            "cmd_id": f"CMD-{uuid.uuid4().hex[:10].upper()}",
+            "cmd": "START_DEMO",
+            "auth_token": effective_token,
+            "session_id": "REMOTE-DEMO" if not is_local_origin else "UI-OPERATOR-01",
+            "seq": runtime.next_seq(),
+            "params": {"arm_hardware": req.arm_hardware},
+        })
+        if verdict.detected:
+            db["security_events"].insert_one({
+                "event_uid": f"SEC-{uuid.uuid4().hex[:8].upper()}",
+                "device_id": settings.device_id,
+                "timestamp": utcnow(),
+                "source_mode": "HARDWARE_DEMO",
+                "attack_type": verdict.attack_type,
+                "classification": verdict.classification,
+                "severity": verdict.severity,
+                "blocked": True,
+                "source_actor": client_host or "UNKNOWN_REMOTE",
+                "description": f"Unauthorized HARDWARE_DEMO start rejected: {verdict.description}",
+                "evidence_json": verdict.evidence,
+            })
+            return {
+                "accepted": False,
+                "blocked_by_ids": True,
+                "status": "BLOCKED_BY_IDS",
+                "detail": verdict.description,
+                "hardware_demo": runtime.hardware_demo.get_status(),
+            }
+
         if runtime.simulator.active:
             runtime.simulator.stop()
         target_rpm = float((req.params or {}).get("commanded_rpm", 100.0))
@@ -1105,7 +1203,7 @@ def simulation_start(req: SimulationRequest, db: Database = Depends(get_db)):
             db=db,
             scenario_run_id=req.scenario_run_id,
             arm_hardware=req.arm_hardware,
-            auth_token=req.auth_token,
+            auth_token=effective_token,
         )
         if res.get("accepted") and runtime.safety_engine.latest_state and runtime.safety_engine.latest_state.get("telemetry"):
             st = runtime.safety_engine.process_telemetry(

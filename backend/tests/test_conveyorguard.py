@@ -1631,3 +1631,52 @@ def test_output_diagnostic_and_hall_vs_stall_distinction():
             assert off_missing_hall["category"] == "Sensor Fault"
     finally:
         _teardown_mock_esp32()
+
+
+def test_serial_to_render_bridge_parsers_and_ingest():
+    from scripts.serial_to_render_bridge import AsciiTableParser, normalize_json_telemetry
+
+    parser = AsciiTableParser(device_id=settings.device_id)
+    table_lines = [
+        "| Parameter            | Value       | Unit      |",
+        "| Motor Status         | RUN         | -         |",
+        "| Motor PWM            | 180         | 0-255     |",
+        "| Motor RPM            | 132.5       | RPM       |",
+        "| Hall Pulses          | 24          | Count     |",
+        "| Hall Pin             | HIGH        | -         |",
+        "| Last Pulse Age       | 120         | ms        |",
+        "| DS18B20 Count        | 2           | Count     |",
+        "| Temperature 1        | 31.40       | C         |",
+        "| Temperature 2        | 30.90       | C         |",
+        "| MPU6500 Status       | OK          | -         |",
+        "| WHO_AM_I             | 0x70        | HEX       |",
+        "| Accel Config         | 0x08        | HEX       |",
+        "| Acceleration X       | 0.12        | m/s^2     |",
+        "| Acceleration Y       | -0.08       | m/s^2     |",
+        "| Acceleration Z       | 9.81        | m/s^2     |",
+        "| Total Acceleration   | 9.81        | m/s^2     |",
+        "| Vibration RMS        | 0.085       | m/s^2     |",
+    ]
+    parsed = None
+    for ln in table_lines:
+        parsed = parser.feed_line(ln)
+    assert parsed is not None
+    assert parsed["motor_status"] == "RUNNING"
+    assert parsed["pwm_duty"] == 71
+    assert parsed["actual_rpm"] == 132.5
+    assert parsed["temperature_1"] == 31.4
+    assert parsed["temperature_2"] == 30.9
+    assert parsed["mpu_who_am_i"] == "0x70"
+    assert "auth_token" not in parsed
+
+    norm = normalize_json_telemetry({"type": "telemetry", "sequence": 7, "actual_rpm": 120.0, "auth_token": "secret"}, settings.device_id)
+    assert "type" not in norm and "auth_token" not in norm
+    assert norm["source_mode"] == "HARDWARE"
+
+    with TestClient(app) as client:
+        client.post("/api/system/reset-all")
+        res = client.post("/api/telemetry/ingest", json=parsed)
+        assert res.status_code == 200
+        body = res.json()
+        assert body["operational_state"] == "NORMAL"
+        assert body["db_persisted"] is True

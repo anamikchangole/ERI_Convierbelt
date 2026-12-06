@@ -116,6 +116,25 @@
 #define MAX_CMD_LINE_LEN                768
 #define CMD_REPLAY_CACHE_SIZE           16
 
+// --- Optional Direct ESP32 Wi-Fi -> Render Cloud -> MongoDB Atlas Telemetry ---
+// Configure CONVEYORGUARD_WIFI_SSID & CONVEYORGUARD_WIFI_PASSWORD in secrets.h
+#ifndef CONVEYORGUARD_WIFI_SSID
+  #define CONVEYORGUARD_WIFI_SSID       ""
+#endif
+#ifndef CONVEYORGUARD_WIFI_PASSWORD
+  #define CONVEYORGUARD_WIFI_PASSWORD   ""
+#endif
+#ifndef CONVEYORGUARD_CLOUD_API_BASE
+  #define CONVEYORGUARD_CLOUD_API_BASE  "https://eri-convierbelt.onrender.com/api"
+#endif
+#ifndef CONVEYORGUARD_API_USERNAME
+  #define CONVEYORGUARD_API_USERNAME    "admin"
+#endif
+#ifndef CONVEYORGUARD_API_PASSWORD
+  #define CONVEYORGUARD_API_PASSWORD    ""
+#endif
+#define WIFI_TELEMETRY_INTERVAL_MS      10000UL // 10-second real-time cloud upload interval
+
 // --- Offline Incident Recorder & Persistent Queue (LittleFS) ---
 #define OFFLINE_INCIDENTS_FILE          "/incidents.jsonl"
 #define OFFLINE_INCIDENTS_TMP           "/incidents.tmp"

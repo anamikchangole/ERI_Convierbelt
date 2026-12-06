@@ -23,11 +23,13 @@
 #include "motor_protection.h"
 #include "comms_protocol.h"
 #include "incident_recorder.h"
+#include "wifi_telemetry.h"
 
 SensorManager sensorManager;
 MotorProtectionController motorController;
 CommsProtocol commsProtocol;
 OfflineIncidentRecorder incidentRecorder;
+WifiTelemetryClient wifiTelemetry;
 
 unsigned long lastTelemetryMs = 0;
 
@@ -62,6 +64,7 @@ void setup() {
 
   // Initialize sensors (MPU6500 @ 0x68, Dual DS18B20 @ GPIO4, A3144 Hall @ GPIO32)
   sensorManager.begin(DEFAULT_PULSES_PER_REV);
+  wifiTelemetry.begin();
 
   // Configure ESP32 Hardware Task Watchdog (WDT)
 #if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
@@ -114,11 +117,12 @@ void loop() {
   // 3. Autonomous local hardware fault evaluation + offline incident capture + 4s demo timer
   motorController.evaluateProtection(sensorManager);
 
-  // 5. Emit periodic structured JSON telemetry at 5 Hz and sync queued offline incidents
+  // 5. Emit periodic structured JSON telemetry at 5 Hz, 10s Wi-Fi cloud ingest, and sync queued offline incidents
   unsigned long now = millis();
   if (now - lastTelemetryMs >= TELEMETRY_INTERVAL_MS) {
     lastTelemetryMs = now;
     commsProtocol.sendTelemetry(sensorManager, motorController, &incidentRecorder);
   }
+  wifiTelemetry.maybeQueueTelemetry(sensorManager, motorController, commsProtocol.getBootEpoch());
   commsProtocol.maybeSyncOfflineIncident(incidentRecorder);
 }

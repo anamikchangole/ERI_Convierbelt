@@ -257,6 +257,7 @@ export interface LiveState {
   detection_latency_ms: number;
   hardware_connection: {
     connected: boolean;
+    wifi_connected?: boolean;
     port: string | null;
     baud_rate: number;
     rx_packets: number;

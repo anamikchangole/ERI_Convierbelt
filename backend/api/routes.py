@@ -1015,9 +1015,16 @@ def ingest_telemetry(req: TelemetryIngestRequest):
             state["active_incident"]["incident_id"], demo_ctx.get("scenario_run_id")
         )
     if req.source_mode == "HARDWARE":
+        wifi_conn = runtime.is_wifi_connected()
+        state["hardware_connection"] = {
+            **(state.get("hardware_connection") or runtime.serial_manager.get_status()),
+            "wifi_connected": wifi_conn,
+            "wifi_scenario": runtime.wifi_scenario,
+            "wifi_last_ack": runtime.wifi_last_cmd_ack,
+        }
         state["hardware_demo"] = {
             **runtime.hardware_demo.get_status(),
-            "wifi_connected": runtime.is_wifi_connected(),
+            "wifi_connected": wifi_conn,
             "wifi_scenario": runtime.wifi_scenario,
         }
         state["command_acknowledgement"] = runtime.wifi_last_cmd_ack or runtime.hardware_demo.last_ack or runtime.serial_manager.last_ack

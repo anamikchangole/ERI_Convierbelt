@@ -25,7 +25,17 @@ export const TopStatusBar: React.FC<TopStatusBarProps> = ({
   onLogout,
 }) => {
   const { prefs, resolvedTheme, updatePrefs, t } = usePreferences();
-  const hwConn = liveState?.hardware_connection?.connected || false;
+  const usbConn = Boolean(liveState?.hardware_connection?.connected);
+  const tsMs = liveState?.timestamp ? Date.parse(liveState.timestamp) : NaN;
+  const recentHw = Boolean(
+    liveState?.source_mode === 'HARDWARE' && !Number.isNaN(tsMs) && Date.now() - tsMs < 35000
+  );
+  const wifiConn = Boolean(
+    liveState?.hardware_connection?.wifi_connected ||
+    liveState?.hardware_demo?.wifi_connected ||
+    recentHw
+  );
+  const hwConn = usbConn || wifiConn;
   const ind = liveState?.indicators || {
     green_run: false,
     red_stop: true,
@@ -68,7 +78,11 @@ export const TopStatusBar: React.FC<TopStatusBarProps> = ({
         <div className="hidden md:flex items-center gap-2 px-3.5 py-2 bg-white dark:bg-[#111113] border border-slate-200/80 dark:border-zinc-800 rounded-2xl text-xs text-slate-600 dark:text-zinc-300 shadow-[0_2px_8px_rgba(15,23,42,0.02)]">
           <span className={`w-2 h-2 rounded-full ${hwConn ? 'bg-emerald-500' : 'bg-slate-300 dark:bg-zinc-600'}`} />
           <span className="font-medium text-slate-700 dark:text-zinc-200">
-            {hwConn ? liveState?.hardware_connection?.port : t('esp32Offline')}
+            {usbConn
+              ? liveState?.hardware_connection?.port || t('esp32Online')
+              : wifiConn
+              ? t('esp32Online')
+              : t('esp32Offline')}
           </span>
           <span className="text-slate-300 dark:text-zinc-700">·</span>
           <span className={`w-2 h-2 rounded-full ${wsConnected ? 'bg-emerald-500' : 'bg-rose-500'}`} />

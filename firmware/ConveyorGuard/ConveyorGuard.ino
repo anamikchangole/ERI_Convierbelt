@@ -82,6 +82,10 @@ void setup() {
   Serial.print(commsProtocol.getBootEpoch());
   Serial.print(",\"last_cmd_seq\":");
   Serial.print(commsProtocol.getLastCmdSeq());
+  Serial.print(",\"operating_mode\":\"");
+  Serial.print(operatingModeStr(motorController.getOperatingMode()));
+  Serial.print("\",\"standalone_enabled\":");
+  Serial.print(motorController.isStandaloneEnabled() ? "true" : "false");
   Serial.print(",\"system_state\":\"");
   Serial.print(systemStateStr(motorController.getSystemState()));
   Serial.println("\",\"motor_status\":\"STOPPED\",\"hardware_armed\":false}");
@@ -90,16 +94,19 @@ void setup() {
 void loop() {
   esp_task_wdt_reset();
 
-  // 1. Poll and validate incoming serial commands
+  // 1. Poll and validate incoming signed serial commands (optional in STANDALONE, required in WEBSITE_CONTROLLED)
   commsProtocol.pollSerialCommands(sensorManager, motorController);
 
   // 2. Non-blocking sensor acquisition (pass minRpm + PPR for speed-aware Hall timeout)
   sensorManager.update(motorController.getCommandedRpm(), motorController.getThresholds().minRpm);
 
-  // 3. Autonomous local hardware fault evaluation + 4-second demo timer
+  // 3. Poll deliberate local operator button (onboard BOOT GPIO0 after startup settle)
+  motorController.pollLocalEnableButton(sensorManager);
+
+  // 4. Autonomous local hardware fault evaluation + 4-second demo timer
   motorController.evaluateProtection(sensorManager.getData(), sensorManager.getPulsesPerRev());
 
-  // 4. Emit periodic structured JSON telemetry at 5 Hz
+  // 5. Emit periodic structured JSON telemetry at 5 Hz regardless of backend connectivity
   unsigned long now = millis();
   if (now - lastTelemetryMs >= TELEMETRY_INTERVAL_MS) {
     lastTelemetryMs = now;

@@ -61,6 +61,20 @@
 #define DEFAULT_MIN_RUNNING_DUTY_PCT    40    // Minimum steady running duty (%) at min RPM
 #define DEFAULT_MAX_RUNNING_DUTY_PCT    95    // Maximum running duty (%) at max RPM
 
+// --- Default Operating Mode & Deliberate Local Enable ---
+// ESP32 boots in STANDALONE mode by default so normal motor operation is
+// independent of website/backend availability, while NEVER auto-starting on boot,
+// watchdog reset, or fault recovery without a deliberate local operator action.
+// Uses onboard ESP32 Dev Module BOOT tactile button (GPIO0, INPUT_PULLUP after
+// boot settle) so ZERO external wiring or existing GPIO assignments change.
+#define DEFAULT_STANDALONE_MODE         true
+#define DEFAULT_STANDALONE_TARGET_RPM   120.0f
+#define PIN_LOCAL_ENABLE_BTN            0       // Onboard BOOT button (active LOW after boot)
+#define LOCAL_ENABLE_BOOT_SETTLE_MS     1500UL  // Ignore boot window after reset
+#define LOCAL_BTN_IDLE_CONFIRM_MS       200UL   // Require idle HIGH observed before any edge
+#define LOCAL_BTN_DEBOUNCE_MS           80UL    // Minimum stable press duration (ms)
+#define LOCAL_BTN_LONG_PRESS_MS         1500UL  // Hold >= 1.5s clears fault latch to STOPPED
+
 // --- Timing Intervals (Non-blocking millis) ---
 #define TELEMETRY_INTERVAL_MS     200UL   // 5 Hz structured telemetry
 #define SENSOR_FAST_INTERVAL_MS   20UL    // 50 Hz MPU6500 sampling

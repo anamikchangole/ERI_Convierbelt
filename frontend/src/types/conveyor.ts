@@ -46,6 +46,10 @@ export interface TelemetryPayload {
   hall_pulse_count?: number;
   motor_status: string;
   system_state?: string;
+  operating_mode?: 'STANDALONE' | 'WEBSITE_CONTROLLED' | string;
+  standalone_enabled?: boolean;
+  standalone_target_rpm?: number;
+  local_enable_pin?: number;
   armed?: boolean;
   sensor_health: Record<string, string>;
   fault_latched: boolean;
@@ -76,6 +80,7 @@ export interface HardwareDemoStatus {
   hardware_connected: boolean;
   heartbeat_fresh: boolean;
   hardware_armed: boolean;
+  operating_mode?: string;
 }
 
 export interface SensorDiagnostic {
@@ -109,6 +114,8 @@ export interface LiveState {
   source_mode: 'HARDWARE' | 'SIMULATION';
   operational_state: 'NORMAL' | 'MECHANICAL_FAULT' | 'SENSOR_FAULT' | 'CYBERATTACK' | 'COMM_FAILURE';
   system_state?: string;
+  operating_mode?: 'STANDALONE' | 'WEBSITE_CONTROLLED' | string;
+  standalone_enabled?: boolean;
   hardware_armed?: boolean;
   genuine_fault_active?: boolean;
   scenario_active?: boolean;
@@ -118,6 +125,10 @@ export interface LiveState {
   hardware_demo?: HardwareDemoStatus;
   command_acknowledgement?: Record<string, any> | null;
   motor_startup_diagnostics?: {
+    operating_mode?: string;
+    standalone_enabled?: boolean;
+    standalone_target_rpm?: number;
+    local_enable_pin?: number;
     hardware_armed: boolean;
     motor_start_requested: boolean;
     motor_start_accepted: boolean;

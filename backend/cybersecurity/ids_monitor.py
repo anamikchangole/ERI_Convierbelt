@@ -35,6 +35,7 @@ class CyberSecurityMonitor:
         "RESET_FAULT",
         "EMERGENCY_FAULT",
         "SET_CALIBRATION",
+        "SET_OPERATING_MODE",
         "HEARTBEAT",
         "ARM_HARDWARE",
         "START_DEMO",
@@ -339,19 +340,22 @@ class CyberSecurityMonitor:
                     )
             self._last_telemetry_seq = seq_int
 
-        # 3. Heartbeat timeout check
-        hb_age = float(telemetry.get("heartbeat_age_ms", 0.0) or 0.0)
-        if hb_age > settings.heartbeat_timeout_sec * 1000.0:
-            return SecurityVerdict(
-                detected=True,
-                attack_type="HEARTBEAT_LOSS",
-                classification="COMM_FAILURE",
-                severity="HIGH",
-                blocked=True,
-                description=f"ESP32 heartbeat age ({hb_age:.0f} ms) exceeded timeout ({settings.heartbeat_timeout_sec*1000:.0f} ms).",
-                evidence={"heartbeat_age_ms": hb_age},
-                requires_shutdown=True,
-            )
+        # 3. Heartbeat timeout check (ONLY enforced when NOT in STANDALONE mode;
+        # STANDALONE motor operation intentionally runs independently of website/backend heartbeats)
+        op_mode = str(telemetry.get("operating_mode") or "").upper()
+        if op_mode != "STANDALONE":
+            hb_age = float(telemetry.get("heartbeat_age_ms", 0.0) or 0.0)
+            if hb_age > settings.heartbeat_timeout_sec * 1000.0:
+                return SecurityVerdict(
+                    detected=True,
+                    attack_type="HEARTBEAT_LOSS",
+                    classification="COMM_FAILURE",
+                    severity="HIGH",
+                    blocked=True,
+                    description=f"ESP32 heartbeat age ({hb_age:.0f} ms) exceeded timeout ({settings.heartbeat_timeout_sec*1000:.0f} ms).",
+                    evidence={"heartbeat_age_ms": hb_age},
+                    requires_shutdown=True,
+                )
 
         # 4. False Data Injection (FDI) cross-check: physical impossibility with spoofed status
         cmd_rpm = float(telemetry.get("commanded_rpm", 0.0) or 0.0)

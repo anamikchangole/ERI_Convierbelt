@@ -47,6 +47,11 @@ class HardwareArmRequest(BaseModel):
     auth_token: Optional[str] = None
 
 
+class OperatingModeRequest(BaseModel):
+    operating_mode: str = "STANDALONE"  # STANDALONE | WEBSITE_CONTROLLED
+    auth_token: Optional[str] = None
+
+
 class MotorCommandRequest(BaseModel):
     cmd: str
     target_rpm: Optional[float] = None
@@ -85,6 +90,7 @@ class CalibrationUpdateRequest(BaseModel):
     kickstart_duration_ms: int = Field(default=250, ge=0, le=600)
     min_running_duty_pct: int = Field(default=40, ge=20, le=85)
     max_running_duty_pct: int = Field(default=95, ge=40, le=100)
+    standalone_target_rpm: float = Field(default=120.0, ge=20.0, le=250.0)
     relearn_roms: bool = False
     redundant_sensors_json: Dict[str, Any] = Field(default_factory=dict)
 
@@ -131,6 +137,10 @@ class TelemetryIngestRequest(BaseModel):
     hall_operation_established: Optional[bool] = None
     motor_status: Optional[str] = None
     system_state: Optional[str] = None
+    operating_mode: Optional[str] = None
+    standalone_enabled: Optional[bool] = None
+    standalone_target_rpm: Optional[float] = None
+    local_enable_pin: Optional[int] = None
     armed: Optional[bool] = None
     fault_latched: bool = False
     genuine_fault_active: bool = False
@@ -200,6 +210,8 @@ class RuntimeContainer:
             motor_status="STOPPED",
             system_state=str(boot_packet.get("system_state") or "STOPPED"),
             hardware_armed=bool(boot_packet.get("armed", False)),
+            operating_mode=boot_packet.get("operating_mode"),
+            standalone_enabled=boot_packet.get("standalone_enabled"),
         )
         try:
             with db_session() as db:
@@ -208,6 +220,8 @@ class RuntimeContainer:
             self.hardware_demo.on_esp32_boot(db=None)
         if self.safety_engine.latest_state:
             self.safety_engine.latest_state["system_state"] = str(boot_packet.get("system_state") or "STOPPED")
+            self.safety_engine.latest_state["operating_mode"] = self.motor_controller.last_known_operating_mode
+            self.safety_engine.latest_state["standalone_enabled"] = self.motor_controller.last_known_standalone_enabled
             self.safety_engine.latest_state["hardware_armed"] = bool(boot_packet.get("armed", False))
             self.safety_engine.latest_state["hardware_demo"] = self.hardware_demo.get_status()
             self.ws_hub.broadcast_threadsafe(self.safety_engine.latest_state)
@@ -436,6 +450,98 @@ def arm_hardware(req: HardwareArmRequest, request: Request, db: Database = Depen
     return {**res, "hardware_demo": runtime.hardware_demo.get_status()}
 
 
+@router.post("/hardware/mode")
+def set_operating_mode(req: OperatingModeRequest, request: Request, db: Database = Depends(get_db)):
+    op_mode = (req.operating_mode or "").upper().strip()
+    if op_mode not in ("STANDALONE", "WEBSITE_CONTROLLED"):
+        raise HTTPException(status_code=422, detail="operating_mode must be STANDALONE or WEBSITE_CONTROLLED")
+
+    client_host = request.client.host if request.client else ""
+    is_local_origin = client_host in ("127.0.0.1", "::1", "localhost", "testclient") and not request.headers.get("x-forwarded-for")
+    bearer = _extract_token(request.headers.get("authorization"), None)
+    has_valid_jwt = bool(bearer and verify_access_token(bearer))
+
+    if req.auth_token is not None:
+        token = req.auth_token
+    elif has_valid_jwt or is_local_origin:
+        token = settings.operator_session_token
+    else:
+        token = ""
+
+    cmd_id = f"CMD-{uuid.uuid4().hex[:10].upper()}"
+    seq = runtime.next_seq()
+    verdict = runtime.safety_engine.ids_monitor.inspect_incoming_command({
+        "cmd_id": cmd_id,
+        "cmd": "SET_OPERATING_MODE",
+        "auth_token": token,
+        "session_id": "REMOTE-MODE" if not is_local_origin else "UI-OPERATOR-01",
+        "seq": seq,
+        "params": {"operating_mode": op_mode},
+    })
+    if verdict.detected:
+        db["security_events"].insert_one({
+            "event_uid": f"SEC-{uuid.uuid4().hex[:8].upper()}",
+            "device_id": settings.device_id,
+            "timestamp": utcnow(),
+            "source_mode": "HARDWARE",
+            "attack_type": verdict.attack_type,
+            "classification": verdict.classification,
+            "severity": verdict.severity,
+            "blocked": True,
+            "source_actor": client_host or "UNKNOWN_REMOTE",
+            "description": f"Unauthorized operating mode change rejected: {verdict.description}",
+            "evidence_json": verdict.evidence,
+        })
+        return {
+            "accepted": False,
+            "blocked_by_ids": True,
+            "cmd_id": cmd_id,
+            "status": "BLOCKED_BY_IDS",
+            "detail": verdict.description,
+            "operating_mode": runtime.motor_controller.last_known_operating_mode,
+        }
+
+    if runtime.hardware_demo.mode == "HARDWARE_DEMO" and runtime.hardware_demo.active:
+        return {
+            "accepted": False,
+            "status": "REJECTED",
+            "detail": "Stop active HARDWARE_DEMO before switching operating mode.",
+            "operating_mode": runtime.motor_controller.last_known_operating_mode,
+        }
+
+    res = runtime.motor_controller.validate_and_execute(
+        cmd="SET_OPERATING_MODE",
+        params={"operating_mode": op_mode},
+        auth_token=token,
+    )
+    db["command_logs"].insert_one({
+        "cmd_id": res.get("cmd_id") or cmd_id,
+        "device_id": settings.device_id,
+        "session_id": "UI-OPERATOR-01",
+        "sequence": seq,
+        "command": "SET_OPERATING_MODE",
+        "params_json": {"operating_mode": op_mode},
+        "source_mode": "HARDWARE",
+        "auth_verified": True,
+        "ack_status": res.get("status", "UNKNOWN"),
+        "ack_detail": res.get("detail", ""),
+        "latency_ms": res.get("latency_ms", 0.0),
+        "timestamp": utcnow(),
+    })
+    if runtime.safety_engine.latest_state:
+        runtime.safety_engine.latest_state["operating_mode"] = runtime.motor_controller.last_known_operating_mode
+        runtime.safety_engine.latest_state["standalone_enabled"] = runtime.motor_controller.last_known_standalone_enabled
+        runtime.safety_engine.latest_state["hardware_armed"] = runtime.motor_controller.last_known_armed
+        runtime.safety_engine.latest_state["command_acknowledgement"] = res
+        runtime.safety_engine.latest_state["hardware_demo"] = runtime.hardware_demo.get_status()
+        runtime.ws_hub.broadcast_threadsafe(runtime.safety_engine.latest_state)
+    return {
+        **res,
+        "operating_mode": runtime.motor_controller.last_known_operating_mode,
+        "hardware_demo": runtime.hardware_demo.get_status(),
+    }
+
+
 # --- Motor Control & Cybersecurity Verification ---
 @router.post("/control/command")
 def send_motor_command(req: MotorCommandRequest, db: Database = Depends(get_db)):
@@ -631,6 +737,10 @@ def ingest_telemetry(req: TelemetryIngestRequest):
         "hall_operation_established": req.hall_operation_established,
         "motor_status": motor_status,
         "system_state": req.system_state or ("RUNNING" if motor_status == "RUNNING" else "STOPPED"),
+        "operating_mode": req.operating_mode,
+        "standalone_enabled": req.standalone_enabled,
+        "standalone_target_rpm": req.standalone_target_rpm,
+        "local_enable_pin": req.local_enable_pin,
         "armed": req.armed,
         "fault_latched": req.fault_latched,
         "genuine_fault_active": req.genuine_fault_active,
@@ -1126,6 +1236,7 @@ def get_calibration(db: Database = Depends(get_db)):
         "kickstart_duration_ms": cal.get("kickstart_duration_ms", 250),
         "min_running_duty_pct": cal.get("min_running_duty_pct", 40),
         "max_running_duty_pct": cal.get("max_running_duty_pct", 95),
+        "standalone_target_rpm": cal.get("standalone_target_rpm", 120.0),
         "redundant_sensors_json": cal.get("redundant_sensors_json") or {},
     }
 
@@ -1156,6 +1267,7 @@ def update_calibration(req: CalibrationUpdateRequest, db: Database = Depends(get
                 "kickstart_duration_ms": req.kickstart_duration_ms,
                 "min_running_duty_pct": req.min_running_duty_pct,
                 "max_running_duty_pct": req.max_running_duty_pct,
+                "standalone_target_rpm": req.standalone_target_rpm,
                 "redundant_sensors_json": req.redundant_sensors_json,
                 "updated_at": utcnow(),
             }
@@ -1179,6 +1291,7 @@ def update_calibration(req: CalibrationUpdateRequest, db: Database = Depends(get
                 "kickstart_duration_ms": req.kickstart_duration_ms,
                 "min_running_duty_pct": req.min_running_duty_pct,
                 "max_running_duty_pct": req.max_running_duty_pct,
+                "standalone_target_rpm": req.standalone_target_rpm,
                 "relearn_roms": req.relearn_roms,
             },
         )

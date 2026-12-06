@@ -118,6 +118,11 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ armed }),
     }),
+  setOperatingMode: (operating_mode: 'STANDALONE' | 'WEBSITE_CONTROLLED') =>
+    request<any>('/hardware/mode', {
+      method: 'POST',
+      body: JSON.stringify({ operating_mode }),
+    }),
 
   sendCommand: (payload: {
     cmd: string;

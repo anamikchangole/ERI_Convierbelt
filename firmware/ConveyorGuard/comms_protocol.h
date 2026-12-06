@@ -83,6 +83,10 @@ public:
     Serial.print(",\"hall_pulse_count\":"); Serial.print(d.pulseCount);
     Serial.print(",\"hall_operation_established\":"); Serial.print(d.hallOperationEstablished ? "true" : "false");
     Serial.print(",\"motor_status\":\""); Serial.print(motorStateStr(sysState, motor.getCommandedRpm())); Serial.print("\"");
+    Serial.print(",\"operating_mode\":\""); Serial.print(operatingModeStr(motor.getOperatingMode())); Serial.print("\"");
+    Serial.print(",\"standalone_enabled\":"); Serial.print(motor.isStandaloneEnabled() ? "true" : "false");
+    Serial.print(",\"standalone_target_rpm\":"); Serial.print(motor.getThresholds().standaloneTargetRpm, 1);
+    Serial.print(",\"local_enable_pin\":"); Serial.print(PIN_LOCAL_ENABLE_BTN);
     Serial.print(",\"system_state\":\""); Serial.print(systemStateStr(sysState)); Serial.print("\"");
     Serial.print(",\"hardware_armed\":"); Serial.print(motor.isHardwareArmed() ? "true" : "false");
 
@@ -423,6 +427,8 @@ private:
     Serial.print(",\"cmd_id\":\""); Serial.print(cmdId); Serial.print("\"");
     Serial.print(",\"status\":\""); Serial.print(status); Serial.print("\"");
     Serial.print(",\"detail\":\""); Serial.print(detail); Serial.print("\"");
+    Serial.print(",\"operating_mode\":\""); Serial.print(operatingModeStr(motor.getOperatingMode())); Serial.print("\"");
+    Serial.print(",\"standalone_enabled\":"); Serial.print(motor.isStandaloneEnabled() ? "true" : "false");
     Serial.print(",\"system_state\":\""); Serial.print(systemStateStr(motor.getSystemState())); Serial.print("\"");
     Serial.print(",\"scenario_state\":\""); Serial.print(motor.getDemoStateStr()); Serial.print("\"");
     Serial.print(",\"boot_epoch\":"); Serial.print(_bootEpoch);
@@ -525,6 +531,23 @@ private:
       return;
     }
 
+    if (cmd == "SET_OPERATING_MODE") {
+      String modeStr = getStr(kvs, kvCount, "operating_mode", "");
+      modeStr.toUpperCase();
+      String reason;
+      if (motor.setOperatingMode(modeStr, reason)) {
+        sendAck(
+          cmdId,
+          "OK",
+          modeStr == "STANDALONE" ? "MODE_STANDALONE" : "MODE_WEBSITE_CONTROLLED",
+          motor
+        );
+      } else {
+        sendAck(cmdId, "REJECTED", reason, motor);
+      }
+      return;
+    }
+
     if (cmd == "ARM_HARDWARE") {
       bool armed = getBool(kvs, kvCount, "armed", true);
       String reason;
@@ -615,6 +638,7 @@ private:
       float limitVib = getFloat(kvs, kvCount, "limit_vib_rms", -1.0f);
       float limitMaxRpm = getFloat(kvs, kvCount, "limit_max_rpm", -1.0f);
       float limitMinRpm = getFloat(kvs, kvCount, "limit_min_rpm", -1.0f);
+      float standaloneRpm = getFloat(kvs, kvCount, "standalone_target_rpm", -1.0f);
       float speedRed = getFloat(kvs, kvCount, "demo_speed_reduction_factor", -1.0f);
       long minStartDuty = getLong(kvs, kvCount, "min_start_duty_pct", -1L);
       long kickstartMs = getLong(kvs, kvCount, "kickstart_duration_ms", -1L);
@@ -631,8 +655,13 @@ private:
         return;
       }
       float nextMaxRpm = hasKey(kvs, kvCount, "limit_max_rpm") ? limitMaxRpm : t.maxRpm;
+      float nextMinRpm = hasKey(kvs, kvCount, "limit_min_rpm") ? limitMinRpm : t.minRpm;
       if (hasKey(kvs, kvCount, "limit_min_rpm") && (limitMinRpm < 5.0f || limitMinRpm >= nextMaxRpm)) {
         sendAck(cmdId, "REJECTED", "INVALID_CALIBRATION_BOUNDS: limit_min_rpm [5, maxRpm)", motor);
+        return;
+      }
+      if (hasKey(kvs, kvCount, "standalone_target_rpm") && (standaloneRpm < nextMinRpm || standaloneRpm > nextMaxRpm)) {
+        sendAck(cmdId, "REJECTED", "INVALID_CALIBRATION_BOUNDS: standalone_target_rpm [minRpm, maxRpm]", motor);
         return;
       }
       if (hasKey(kvs, kvCount, "limit_temp_c") && (limitTemp < 30.0f || limitTemp > 95.0f)) {
@@ -665,6 +694,7 @@ private:
       if (hasKey(kvs, kvCount, "pulses_per_rev")) sensors.setPulsesPerRev((uint8_t)ppr);
       if (hasKey(kvs, kvCount, "limit_max_rpm")) t.maxRpm = limitMaxRpm;
       if (hasKey(kvs, kvCount, "limit_min_rpm")) t.minRpm = limitMinRpm;
+      if (hasKey(kvs, kvCount, "standalone_target_rpm")) t.standaloneTargetRpm = standaloneRpm;
       if (hasKey(kvs, kvCount, "limit_temp_c")) t.maxTempC = limitTemp;
       if (hasKey(kvs, kvCount, "limit_vib_rms")) t.maxVibrationRms = limitVib;
       if (hasKey(kvs, kvCount, "demo_speed_reduction_factor")) t.demoSpeedReductionFactor = speedRed;

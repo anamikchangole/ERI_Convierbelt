@@ -87,6 +87,7 @@ class HardwareDemoCoordinator:
                 "hardware_connected": self.motor_controller.serial.is_connected,
                 "heartbeat_fresh": self.motor_controller.serial.is_heartbeat_fresh(),
                 "hardware_armed": self.motor_controller.last_known_armed,
+                "operating_mode": self.motor_controller.last_known_operating_mode,
             }
 
     def get_runtime_context(self) -> Optional[Dict[str, Any]]:
@@ -115,6 +116,12 @@ class HardwareDemoCoordinator:
             if not self.motor_controller.serial.is_connected:
                 return {"accepted": False, "status": "DISCONNECTED", "detail": "ESP32 USB serial is not connected."}
             if armed:
+                if self.motor_controller.operating_mode_confirmed and self.motor_controller.last_known_operating_mode == "STANDALONE":
+                    return {
+                        "accepted": False,
+                        "status": "REJECTED",
+                        "detail": "ESP32 is in STANDALONE mode. Switch operating_mode to WEBSITE_CONTROLLED first.",
+                    }
                 if not self.motor_controller.serial.is_heartbeat_fresh():
                     return {"accepted": False, "status": "REJECTED", "detail": "Heartbeat missing or stale; fresh ESP32 telemetry required before arming."}
                 if self.motor_controller.last_known_fault_latched:
@@ -163,6 +170,13 @@ class HardwareDemoCoordinator:
 
             if not self.motor_controller.serial.is_heartbeat_fresh():
                 return {"accepted": False, "status": "REJECTED", "detail": "ESP32 heartbeat/telemetry is stale; wait for fresh sensor packets."}
+
+            if self.motor_controller.operating_mode_confirmed and self.motor_controller.last_known_operating_mode == "STANDALONE":
+                return {
+                    "accepted": False,
+                    "status": "REJECTED",
+                    "detail": "ESP32 is in STANDALONE mode. Switch to WEBSITE_CONTROLLED mode first before starting HARDWARE_DEMO.",
+                }
 
             if self.motor_controller.last_known_fault_latched:
                 return {"accepted": False, "status": "REJECTED", "detail": "Unresolved hardware fault latch active; resolve and reset first."}

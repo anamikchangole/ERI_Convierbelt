@@ -5,6 +5,15 @@
 #include "config.h"
 #include "sensors.h"
 
+enum OperatingMode {
+  OP_MODE_STANDALONE = 0,
+  OP_MODE_WEBSITE_CONTROLLED = 1
+};
+
+inline const char* operatingModeStr(OperatingMode m) {
+  return (m == OP_MODE_STANDALONE) ? "STANDALONE" : "WEBSITE_CONTROLLED";
+}
+
 enum SystemState {
   SYS_STOPPED = 0,
   SYS_READY,
@@ -41,6 +50,7 @@ inline const char* motorStateStr(SystemState s, float commandedRpm) {
 struct ProtectionThresholds {
   float maxRpm = DEFAULT_MAX_MOTOR_RPM;
   float minRpm = DEFAULT_MIN_MOTOR_RPM;
+  float standaloneTargetRpm = DEFAULT_STANDALONE_TARGET_RPM;
   float maxTempC = DEFAULT_MAX_TEMP_C;
   float maxVibrationRms = DEFAULT_MAX_VIBRATION_RMS;
   uint32_t stallTimeoutMs = DEFAULT_STALL_TIMEOUT_MS;
@@ -88,9 +98,19 @@ public:
     pinMode(PIN_LED_RED_STOP, OUTPUT);
     pinMode(PIN_LED_YELLOW_ALERT, OUTPUT);
     pinMode(PIN_BUZZER_CTRL, OUTPUT);
+    pinMode(PIN_LOCAL_ENABLE_BTN, INPUT_PULLUP);
 
+    _operatingMode = DEFAULT_STANDALONE_MODE ? OP_MODE_STANDALONE : OP_MODE_WEBSITE_CONTROLLED;
     _systemState = _pwmInitialized ? SYS_STOPPED : SYS_FAULT_LATCHED;
     _hardwareArmed = false;
+    _standaloneEnabled = false;
+    _heartbeatMonitoringEnabled = false;
+    _btnBootTimeMs = millis();
+    _btnIdleHighStartMs = 0;
+    _btnIdleConfirmed = false;
+    _btnPressed = false;
+    _btnPressStartMs = 0;
+    _btnLongPressHandled = false;
     _commandedRpm = 0.0f;
     _pwmDutyPct = 0;
     _appliedPwmDutyPct = 0;
@@ -117,17 +137,18 @@ public:
   void recordHeartbeat() {
     _lastHeartbeatMs = millis();
     _heartbeatEstablished = true;
-    _heartbeatMonitoringEnabled = true;
+    // Only enforce remote heartbeat watchdog timeout when WEBSITE_CONTROLLED mode is active
+    _heartbeatMonitoringEnabled = (_operatingMode == OP_MODE_WEBSITE_CONTROLLED);
     if (_commTimeoutActive && !_faultLatched) {
       _commTimeoutActive = false;
       if (_systemState == SYS_COMMUNICATION_LOST) {
-        _systemState = _hardwareArmed ? SYS_READY : SYS_STOPPED;
+        _systemState = (_operatingMode == OP_MODE_WEBSITE_CONTROLLED && _hardwareArmed) ? SYS_READY : SYS_STOPPED;
       }
     }
   }
 
   void setHeartbeatMonitoringEnabled(bool enabled) {
-    _heartbeatMonitoringEnabled = enabled;
+    _heartbeatMonitoringEnabled = enabled && (_operatingMode == OP_MODE_WEBSITE_CONTROLLED);
     _lastHeartbeatMs = millis();
   }
 
@@ -135,8 +156,171 @@ public:
     return _heartbeatEstablished && ((millis() - _lastHeartbeatMs) <= _thresholds.heartbeatTimeoutMs);
   }
 
+  bool setOperatingMode(const String& modeStr, String& rejectReason) {
+    if (modeStr != "STANDALONE" && modeStr != "WEBSITE_CONTROLLED") {
+      rejectReason = "INVALID_OPERATING_MODE: Expected STANDALONE or WEBSITE_CONTROLLED";
+      return false;
+    }
+    if (_demoActive) {
+      rejectReason = "DEMO_ACTIVE: Stop active demonstration before switching operating mode";
+      return false;
+    }
+    if (_faultLatched || _genuineFaultActive) {
+      rejectReason = "FAULT_LATCHED: Clear active fault latch before switching operating mode";
+      return false;
+    }
+
+    OperatingMode nextMode = (modeStr == "STANDALONE") ? OP_MODE_STANDALONE : OP_MODE_WEBSITE_CONTROLLED;
+    // Safe stop on every operating mode transition; never energize motor automatically
+    _commandedRpm = 0.0f;
+    _pwmDutyPct = 0;
+    _kickstartActive = false;
+    _stallStartMs = 0;
+    _standaloneEnabled = false;
+    _hardwareArmed = false;
+    _operatingMode = nextMode;
+    _systemState = SYS_STOPPED;
+    _activeScenario = "NONE";
+    _activeSubtype = "NONE";
+    _demoStateStr = "IDLE";
+    _commTimeoutActive = false;
+    _motorShutdownReason = (nextMode == OP_MODE_STANDALONE)
+      ? "SWITCHED_TO_STANDALONE_STOPPED"
+      : "SWITCHED_TO_WEBSITE_CONTROLLED_STOPPED";
+
+    if (nextMode == OP_MODE_STANDALONE) {
+      _heartbeatMonitoringEnabled = false;
+    } else {
+      _lastHeartbeatMs = millis();
+      _heartbeatEstablished = true;
+      _heartbeatMonitoringEnabled = true;
+    }
+    applyOutputs();
+    return true;
+  }
+
+  // Deliberate local operator button on ESP32 Dev Module onboard BOOT (GPIO0):
+  // - Ignored during initial boot settle window and until idle HIGH is confirmed,
+  //   ensuring reset/power-on/WDT NEVER energize the motor automatically.
+  // - Short press-and-release in STANDALONE mode toggles continuous motor run / stop
+  //   after verifying PWM init, no fault latch, and fresh healthy sensors.
+  // - Long hold (>= 1500 ms) while fault-latched clears fault to STOPPED only
+  //   if sensors are healthy & safe (never auto-restarts motor).
+  void pollLocalEnableButton(const SensorManager& sensors) {
+    unsigned long now = millis();
+    if (now - _btnBootTimeMs < LOCAL_ENABLE_BOOT_SETTLE_MS) {
+      return;
+    }
+
+    bool pressedNow = (digitalRead(PIN_LOCAL_ENABLE_BTN) == LOW);
+    if (!_btnIdleConfirmed) {
+      if (!pressedNow) {
+        if (_btnIdleHighStartMs == 0) {
+          _btnIdleHighStartMs = now;
+        } else if (now - _btnIdleHighStartMs >= LOCAL_BTN_IDLE_CONFIRM_MS) {
+          _btnIdleConfirmed = true;
+        }
+      } else {
+        _btnIdleHighStartMs = 0;
+      }
+      return;
+    }
+
+    if (pressedNow) {
+      if (!_btnPressed) {
+        _btnPressed = true;
+        _btnPressStartMs = now;
+        _btnLongPressHandled = false;
+      } else if (!_btnLongPressHandled && _faultLatched && (now - _btnPressStartMs >= LOCAL_BTN_LONG_PRESS_MS)) {
+        _btnLongPressHandled = true;
+        String rejectReason;
+        if (!resetFault(sensors, rejectReason)) {
+          _motorShutdownReason = rejectReason;
+        }
+      }
+      return;
+    }
+
+    if (_btnPressed) {
+      unsigned long heldMs = now - _btnPressStartMs;
+      bool alreadyHandled = _btnLongPressHandled;
+      _btnPressed = false;
+      _btnLongPressHandled = false;
+
+      if (!alreadyHandled && heldMs >= LOCAL_BTN_DEBOUNCE_MS && heldMs < LOCAL_BTN_LONG_PRESS_MS) {
+        String rejectReason;
+        handleLocalShortPress(sensors, rejectReason);
+      }
+    }
+  }
+
+  bool handleLocalShortPress(const SensorManager& sensors, String& rejectReason) {
+    if (_faultLatched || _genuineFaultActive) {
+      rejectReason = "FAULT_LATCHED: Long-press BOOT (1.5s) or RESET_FAULT required to clear fault";
+      _motorShutdownReason = rejectReason;
+      return false;
+    }
+
+    if (_operatingMode == OP_MODE_WEBSITE_CONTROLLED) {
+      // In WEBSITE_CONTROLLED mode, physical button provides immediate local stop only
+      if (_systemState == SYS_NORMAL_RUNNING || _systemState == SYS_DEMO_ACTIVE) {
+        stopMotor("LOCAL_OPERATOR_STOP");
+        return true;
+      }
+      rejectReason = "WEBSITE_CONTROLLED_MODE: Local start disabled while website control selected";
+      return false;
+    }
+
+    // STANDALONE mode: toggle local motor run/stop deliberately
+    if (_standaloneEnabled && _systemState == SYS_NORMAL_RUNNING) {
+      stopMotor("LOCAL_OPERATOR_STOP");
+      return true;
+    }
+
+    _motorStartRequested = true;
+    _motorStartAccepted = false;
+
+    if (!_pwmInitialized) {
+      rejectReason = "PWM_INIT_FAILED: LEDC motor driver not initialized";
+      _motorShutdownReason = rejectReason;
+      return false;
+    }
+    if (!sensors.hasFreshHealthySensors()) {
+      rejectReason = "SENSORS_UNHEALTHY_OR_STALE: Local enable blocked until dual-DS18B20, MPU6500 & A3144 are healthy";
+      _motorShutdownReason = rejectReason;
+      return false;
+    }
+    const SensorTelemetry& s = sensors.getData();
+    bool t1Over = (s.temp1Status == SENSOR_HEALTHY && !isnan(s.temperature1C) && s.temperature1C > _thresholds.maxTempC);
+    bool t2Over = (s.temp2Status == SENSOR_HEALTHY && !isnan(s.temperature2C) && s.temperature2C > _thresholds.maxTempC);
+    if (t1Over || t2Over || s.vibrationRms > _thresholds.maxVibrationRms) {
+      rejectReason = "UNSAFE_PHYSICAL_LIMIT: Temperature or vibration exceeds safe threshold";
+      _motorShutdownReason = rejectReason;
+      return false;
+    }
+
+    float targetRpm = constrain(_thresholds.standaloneTargetRpm, _thresholds.minRpm, _thresholds.maxRpm);
+    _standaloneEnabled = true;
+    _motorStartAccepted = true;
+    _motorShutdownReason = "NONE";
+    _commandedRpm = targetRpm;
+    _pwmDutyPct = rpmToPwmPct(targetRpm);
+    _kickstartActive = (s.actualRpm < 2.0f) && (_thresholds.kickstartDurationMs > 0);
+    _systemState = SYS_NORMAL_RUNNING;
+    _activeScenario = "NONE";
+    _activeSubtype = "standalone_local_run";
+    _stallStartMs = 0;
+    _motorStartMs = millis();
+    applyOutputs();
+    return true;
+  }
+
   bool setArmed(bool armed, const SensorManager& sensors, String& rejectReason) {
     if (armed) {
+      if (_operatingMode != OP_MODE_WEBSITE_CONTROLLED) {
+        rejectReason = "STANDALONE_MODE_ACTIVE: Switch to WEBSITE_CONTROLLED mode before arming for remote control";
+        return false;
+      }
       if (!_pwmInitialized) {
         rejectReason = "PWM_INIT_FAILED: LEDC channel attach failed";
         return false;
@@ -172,6 +356,11 @@ public:
     _motorStartRequested = true;
     _motorStartAccepted = false;
 
+    if (_operatingMode != OP_MODE_WEBSITE_CONTROLLED) {
+      rejectReason = "STANDALONE_MODE_ACTIVE: Switch to WEBSITE_CONTROLLED mode before remote START_MOTOR";
+      _motorShutdownReason = rejectReason;
+      return false;
+    }
     if (!_pwmInitialized) {
       rejectReason = "PWM_INIT_FAILED: LEDC motor driver not initialized";
       _motorShutdownReason = rejectReason;
@@ -248,12 +437,13 @@ public:
   void stopMotor(const char* reason = "OPERATOR_STOP") {
     _commandedRpm = 0.0f;
     _pwmDutyPct = 0;
+    _standaloneEnabled = false;
     _kickstartActive = false;
     _stallStartMs = 0;
     _demoActive = false;
     _motorShutdownReason = reason ? String(reason) : String("OPERATOR_STOP");
     if (!_faultLatched) {
-      _systemState = _hardwareArmed ? SYS_READY : SYS_STOPPED;
+      _systemState = (_operatingMode == OP_MODE_WEBSITE_CONTROLLED && _hardwareArmed) ? SYS_READY : SYS_STOPPED;
       _activeScenario = "NONE";
       _activeSubtype = "NONE";
       _demoStateStr = "IDLE";
@@ -274,6 +464,11 @@ public:
     _motorStartRequested = true;
     _motorStartAccepted = false;
 
+    if (_operatingMode != OP_MODE_WEBSITE_CONTROLLED) {
+      rejectReason = "STANDALONE_MODE_ACTIVE: Switch to WEBSITE_CONTROLLED mode before START_DEMO";
+      _motorShutdownReason = rejectReason;
+      return false;
+    }
     if (!_pwmInitialized) {
       rejectReason = "PWM_INIT_FAILED";
       _motorShutdownReason = rejectReason;
@@ -391,6 +586,7 @@ public:
 
   void latchFault(const String& reason, bool isGenuineHardwareFault = true) {
     _faultLatched = true;
+    _standaloneEnabled = false;
     _kickstartActive = false;
     if (isGenuineHardwareFault) {
       _genuineFaultActive = true;
@@ -433,6 +629,7 @@ public:
     _faultLatched = false;
     _genuineFaultActive = false;
     _commTimeoutActive = false;
+    _standaloneEnabled = false;
     _faultReason = "NONE";
     _motorShutdownReason = "FAULT_RESET_READY";
     _activeScenario = "NONE";
@@ -441,7 +638,7 @@ public:
     _commandedRpm = 0.0f;
     _pwmDutyPct = 0;
     _stallStartMs = 0;
-    _systemState = _hardwareArmed ? SYS_READY : SYS_STOPPED;
+    _systemState = (_operatingMode == OP_MODE_WEBSITE_CONTROLLED && _hardwareArmed) ? SYS_READY : SYS_STOPPED;
     _lastHeartbeatMs = millis();
     applyOutputs();
     return true;
@@ -459,8 +656,8 @@ public:
     unsigned long now = millis();
     bool isRunning = (_systemState == SYS_NORMAL_RUNNING || _systemState == SYS_DEMO_ACTIVE);
 
-    // 1. Communication heartbeat timeout check (real safety priority whenever running or monitoring active)
-    if (isRunning || _heartbeatMonitoringEnabled) {
+    // 1. Communication heartbeat timeout check (ONLY enforced in WEBSITE_CONTROLLED mode)
+    if (_operatingMode == OP_MODE_WEBSITE_CONTROLLED && (isRunning || _heartbeatMonitoringEnabled)) {
       if ((now - _lastHeartbeatMs) > _thresholds.heartbeatTimeoutMs) {
         _commTimeoutActive = true;
         _heartbeatEstablished = false;
@@ -550,7 +747,9 @@ public:
     applyOutputs();
   }
 
+  OperatingMode getOperatingMode() const { return _operatingMode; }
   SystemState getSystemState() const { return _systemState; }
+  bool isStandaloneEnabled() const { return _standaloneEnabled; }
   bool isHardwareArmed() const { return _hardwareArmed; }
   bool isPwmInitialized() const { return _pwmInitialized; }
   bool isMotorStartRequested() const { return _motorStartRequested; }
@@ -586,9 +785,17 @@ public:
   }
 
 private:
+  OperatingMode _operatingMode = DEFAULT_STANDALONE_MODE ? OP_MODE_STANDALONE : OP_MODE_WEBSITE_CONTROLLED;
   SystemState _systemState = SYS_STOPPED;
   bool _pwmInitialized = false;
+  bool _standaloneEnabled = false;
   bool _hardwareArmed = false;
+  unsigned long _btnBootTimeMs = 0;
+  unsigned long _btnIdleHighStartMs = 0;
+  bool _btnIdleConfirmed = false;
+  bool _btnPressed = false;
+  unsigned long _btnPressStartMs = 0;
+  bool _btnLongPressHandled = false;
   bool _motorStartRequested = false;
   bool _motorStartAccepted = false;
   bool _heartbeatEstablished = false;
@@ -631,9 +838,12 @@ private:
   }
 
   void writeMotorPwm(int dutyPct) {
+    bool modeAuthorized = (_operatingMode == OP_MODE_STANDALONE)
+                            ? _standaloneEnabled
+                            : (_hardwareArmed && !_commTimeoutActive);
     bool allowDrive = _pwmInitialized &&
                       (_systemState == SYS_NORMAL_RUNNING || _systemState == SYS_DEMO_ACTIVE) &&
-                      _hardwareArmed && !_faultLatched && !_genuineFaultActive && !_commTimeoutActive;
+                      modeAuthorized && !_faultLatched && !_genuineFaultActive;
     if (dutyPct <= 0 || !allowDrive) {
       digitalWrite(PIN_BTS_R_EN, LOW);
       digitalWrite(PIN_BTS_L_EN, LOW);

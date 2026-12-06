@@ -77,6 +77,7 @@ export const SettingsPage: React.FC = () => {
     kickstart_duration_ms: 250,
     min_running_duty_pct: 40,
     max_running_duty_pct: 95,
+    standalone_target_rpm: 120,
     redundant_sensors_json: {
       ds18b20_count: 2,
       mpu6050_count: 1,
@@ -642,6 +643,7 @@ export const SettingsPage: React.FC = () => {
                         { tag: 'KICKSTART_MS', desc: 'Kickstart Breakaway Duration (0–600 ms)', key: 'kickstart_duration_ms', def: 250, min: 0, max: 600, step: 50, unit: 'ms' },
                         { tag: 'MIN_RUN_DUTY', desc: 'Calibrated Minimum Running Duty (20–85%)', key: 'min_running_duty_pct', def: 40, min: 20, max: 85, step: 5, unit: '%' },
                         { tag: 'MAX_RUN_DUTY', desc: 'Calibrated Maximum Running Duty (40–100%)', key: 'max_running_duty_pct', def: 95, min: 40, max: 100, step: 5, unit: '%' },
+                        { tag: 'STANDALONE_RPM', desc: 'Default Standalone Continuous Speed (20–250 RPM)', key: 'standalone_target_rpm', def: 120, min: 20, max: 250, step: 5, unit: 'RPM' },
                       ].map((row) => (
                         <tr key={row.tag}>
                           <td className="py-3 px-4 font-mono font-semibold text-[#4F39F6] dark:text-indigo-400">{row.tag}</td>

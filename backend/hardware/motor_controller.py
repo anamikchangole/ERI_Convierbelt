@@ -18,6 +18,7 @@ class MotorController:
         "RESET_FAULT",
         "EMERGENCY_FAULT",
         "SET_CALIBRATION",
+        "SET_OPERATING_MODE",
         "HEARTBEAT",
         "ARM_HARDWARE",
         "START_DEMO",
@@ -40,6 +41,9 @@ class MotorController:
         self.last_known_actual_rpm: float = 0.0
         self.last_known_system_state: str = "STOPPED"
         self.last_known_armed: bool = False
+        self.last_known_operating_mode: str = "STANDALONE"
+        self.last_known_standalone_enabled: bool = False
+        self.operating_mode_confirmed: bool = False
 
     def update_observed_state(
         self,
@@ -53,6 +57,8 @@ class MotorController:
         hall_operation_established: Optional[bool] = None,
         hall_status: str = "HEALTHY",
         hall_pulse_count: int = 0,
+        operating_mode: Optional[str] = None,
+        standalone_enabled: Optional[bool] = None,
     ) -> None:
         self.last_known_fault_latched = fault_latched
         self.last_known_actual_rpm = actual_rpm
@@ -60,6 +66,11 @@ class MotorController:
             self.last_known_system_state = system_state
         if hardware_armed is not None:
             self.last_known_armed = hardware_armed
+        if operating_mode is not None:
+            self.last_known_operating_mode = str(operating_mode).upper()
+            self.operating_mode_confirmed = True
+        if standalone_enabled is not None:
+            self.last_known_standalone_enabled = bool(standalone_enabled)
 
         if hall_status != "HEALTHY":
             self.hall_operation_established = False
@@ -105,6 +116,24 @@ class MotorController:
                 "detail": "Cannot execute motor command while ESP32 is disconnected",
             }
 
+        if cmd in ("START_MOTOR", "START_DEMO") or (cmd == "ARM_HARDWARE" and bool(params.get("armed", True))):
+            if self.operating_mode_confirmed and self.last_known_operating_mode == "STANDALONE":
+                return {
+                    "accepted": False,
+                    "status": "REJECTED",
+                    "detail": "ESP32 is in STANDALONE mode. Switch operating_mode to WEBSITE_CONTROLLED first.",
+                }
+
+        if cmd == "SET_OPERATING_MODE":
+            op_mode = str(params.get("operating_mode", "")).upper()
+            if op_mode not in ("STANDALONE", "WEBSITE_CONTROLLED"):
+                return {
+                    "accepted": False,
+                    "status": "REJECTED",
+                    "detail": f"Invalid operating_mode '{op_mode}'. Must be STANDALONE or WEBSITE_CONTROLLED.",
+                }
+            params["operating_mode"] = op_mode
+
         if cmd in ("START_MOTOR", "SET_SPEED"):
             if self.last_known_fault_latched:
                 return {
@@ -138,6 +167,11 @@ class MotorController:
             self.last_known_fault_latched = bool(ack.get("fault_latched", False))
         if cmd == "ARM_HARDWARE" and ack.get("status") == "OK":
             self.last_known_armed = bool(params.get("armed", True))
+        if cmd == "SET_OPERATING_MODE" and ack.get("status") == "OK":
+            self.last_known_operating_mode = str(params.get("operating_mode", "STANDALONE")).upper()
+            self.operating_mode_confirmed = True
+            self.last_known_armed = False
+            self.last_known_standalone_enabled = False
         return {
             "accepted": ack.get("status") == "OK",
             **ack,

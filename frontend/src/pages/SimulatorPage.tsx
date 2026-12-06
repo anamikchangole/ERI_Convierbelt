@@ -94,6 +94,7 @@ export const SimulatorPage: React.FC<SimulatorPageProps> = ({
   };
 
   const hwConnected = Boolean(liveState?.hardware_connection?.connected || hardwareDemo?.hardware_connected);
+  const opMode = (liveState?.operating_mode || liveState?.telemetry?.operating_mode || hardwareDemo?.operating_mode || 'STANDALONE').toUpperCase();
   const hwArmed = Boolean(liveState?.hardware_armed ?? hardwareDemo?.hardware_armed);
   const hwDemoActiveOrLatched =
     hardwareDemo?.mode === 'HARDWARE_DEMO' &&
@@ -101,6 +102,16 @@ export const SimulatorPage: React.FC<SimulatorPageProps> = ({
       hardwareDemo?.demo_state || ''
     );
   const genuineFaultActive = Boolean(liveState?.genuine_fault_active);
+
+  const handleModeSwitch = async (nextMode: 'STANDALONE' | 'WEBSITE_CONTROLLED') => {
+    try {
+      const res = await api.setOperatingMode(nextMode);
+      setActionMsg({ ok: Boolean(res.accepted), text: res.detail || `Operating mode set to ${nextMode}` });
+      onRefresh();
+    } catch (e: any) {
+      setActionMsg({ ok: false, text: e.message });
+    }
+  };
 
   const handleArm = async (armed: boolean) => {
     try {
@@ -236,6 +247,9 @@ export const SimulatorPage: React.FC<SimulatorPageProps> = ({
               <span className={hwConnected ? 'pill-green' : 'pill-red'}>
                 ESP32 {hwConnected ? 'CONNECTED' : 'DISCONNECTED'}
               </span>
+              <span className={opMode === 'WEBSITE_CONTROLLED' ? 'pill-indigo' : 'pill-slate'}>
+                MODE: {opMode}
+              </span>
               <span className={hardwareDemo?.heartbeat_fresh ? 'pill-green' : 'pill-amber'}>
                 Heartbeat {hardwareDemo?.heartbeat_fresh ? 'FRESH' : 'STALE/WAITING'}
               </span>
@@ -252,10 +266,17 @@ export const SimulatorPage: React.FC<SimulatorPageProps> = ({
               )}
             </div>
 
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                onClick={() => handleModeSwitch(opMode === 'STANDALONE' ? 'WEBSITE_CONTROLLED' : 'STANDALONE')}
+                disabled={!hwConnected || hwDemoActiveOrLatched}
+                className="scada-btn-secondary disabled:opacity-40"
+              >
+                {opMode === 'STANDALONE' ? 'Switch to Website Control' : 'Switch to Standalone'}
+              </button>
               <button
                 onClick={() => handleArm(!hwArmed)}
-                disabled={!hwConnected || hwDemoActiveOrLatched}
+                disabled={!hwConnected || opMode !== 'WEBSITE_CONTROLLED' || hwDemoActiveOrLatched}
                 className={hwArmed ? 'scada-btn-secondary disabled:opacity-40' : 'scada-btn-primary disabled:opacity-40'}
               >
                 {hwArmed ? <ShieldAlert className="w-3.5 h-3.5" /> : <ShieldCheck className="w-3.5 h-3.5" />}
@@ -366,7 +387,7 @@ export const SimulatorPage: React.FC<SimulatorPageProps> = ({
           <div className="flex flex-wrap gap-2 pt-1">
             <button
               onClick={handleStart}
-              disabled={mode === 'HARDWARE_DEMO' && (hwDemoActiveOrLatched || !hwConnected || !hwArmed)}
+              disabled={mode === 'HARDWARE_DEMO' && (hwDemoActiveOrLatched || !hwConnected || opMode !== 'WEBSITE_CONTROLLED' || !hwArmed)}
               className="px-3.5 py-2 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 disabled:cursor-not-allowed text-white text-xs font-medium rounded-lg inline-flex items-center gap-1.5 shadow-sm"
             >
               <Play className="w-3.5 h-3.5" />{' '}

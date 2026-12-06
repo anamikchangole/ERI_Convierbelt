@@ -37,11 +37,28 @@ export const ConveyorControlPage: React.FC<ConveyorControlPageProps> = ({
 
   const hwConnected = liveState?.hardware_connection?.connected || false;
   const faultLatched = liveState?.telemetry?.fault_latched || false;
+  const opMode = (liveState?.operating_mode || liveState?.telemetry?.operating_mode || 'STANDALONE').toUpperCase();
+  const standaloneEnabled = Boolean(liveState?.standalone_enabled ?? liveState?.telemetry?.standalone_enabled);
   const hwArmed = Boolean(liveState?.hardware_armed ?? liveState?.telemetry?.armed);
   const sysState = liveState?.system_state || liveState?.telemetry?.system_state || (hwConnected ? 'STOPPED' : 'DISCONNECTED');
   const stopConf = liveState?.stop_confirmation;
   const mode = simActive ? 'SIMULATION' : 'HARDWARE';
-  const canStart = (simActive || hwConnected) && !faultLatched;
+  const canStart = simActive ? !faultLatched : (hwConnected && !faultLatched && opMode === 'WEBSITE_CONTROLLED' && hwArmed);
+
+  const handleModeSwitch = async (nextMode: 'STANDALONE' | 'WEBSITE_CONTROLLED') => {
+    try {
+      const res = await api.setOperatingMode(nextMode);
+      setAckBanner({
+        status: res.status || (res.accepted ? 'OK' : 'REJECTED'),
+        detail: res.detail || `Operating mode set to ${nextMode}`,
+        cmd_id: res.cmd_id,
+      });
+      loadPortsAndLogs();
+      onRefresh();
+    } catch (e: any) {
+      setAckBanner({ status: 'ERROR', detail: e.message });
+    }
+  };
 
   const handleArmToggle = async () => {
     try {
@@ -163,14 +180,24 @@ export const ConveyorControlPage: React.FC<ConveyorControlPageProps> = ({
                 </strong>
               </span>
               {!simActive && (
-                <button
-                  disabled={!hwConnected}
-                  onClick={handleArmToggle}
-                  className="px-2.5 py-1 rounded-md border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 font-semibold inline-flex items-center gap-1 disabled:opacity-40"
-                >
-                  {hwArmed ? <ShieldAlert className="w-3 h-3 text-amber-600" /> : <ShieldCheck className="w-3 h-3 text-emerald-600" />}
-                  {hwArmed ? 'Disarm' : 'Arm HW'}
-                </button>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    disabled={!hwConnected}
+                    onClick={() => handleModeSwitch(opMode === 'STANDALONE' ? 'WEBSITE_CONTROLLED' : 'STANDALONE')}
+                    className="px-2.5 py-1 rounded-md border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 font-semibold inline-flex items-center gap-1 disabled:opacity-40"
+                    title="Switch ESP32 between STANDALONE (default) and WEBSITE_CONTROLLED"
+                  >
+                    Mode: {opMode === 'STANDALONE' ? 'STANDALONE' : 'WEBSITE'}
+                  </button>
+                  <button
+                    disabled={!hwConnected || opMode !== 'WEBSITE_CONTROLLED'}
+                    onClick={handleArmToggle}
+                    className="px-2.5 py-1 rounded-md border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 font-semibold inline-flex items-center gap-1 disabled:opacity-40"
+                  >
+                    {hwArmed ? <ShieldAlert className="w-3 h-3 text-amber-600" /> : <ShieldCheck className="w-3 h-3 text-emerald-600" />}
+                    {hwArmed ? 'Disarm' : 'Arm HW'}
+                  </button>
+                </div>
               )}
             </div>
           </div>
@@ -240,7 +267,12 @@ export const ConveyorControlPage: React.FC<ConveyorControlPageProps> = ({
               Motor is locked due to a fault. Click <strong>Reset Fault</strong> first, then click <strong>Start Motor</strong>.
             </div>
           )}
-          {!simActive && hwConnected && !hwArmed && !faultLatched && (
+          {!simActive && hwConnected && opMode === 'STANDALONE' && !faultLatched && (
+            <div className="text-xs text-indigo-800 dark:text-indigo-200 bg-indigo-50 dark:bg-indigo-500/15 border border-indigo-200 dark:border-indigo-500/30 px-3 py-2 rounded-lg">
+              ESP32 is in <strong>STANDALONE Mode</strong> (Local Enable: {standaloneEnabled ? 'ACTIVE' : 'STOPPED'}). Press the onboard <strong>BOOT (GPIO0)</strong> button to start/stop locally without website commands, or click <strong>Mode: STANDALONE</strong> in Step 1 to switch to <strong>WEBSITE_CONTROLLED</strong>.
+            </div>
+          )}
+          {!simActive && hwConnected && opMode === 'WEBSITE_CONTROLLED' && !hwArmed && !faultLatched && (
             <div className="text-xs text-amber-800 dark:text-amber-200 bg-amber-50 dark:bg-amber-500/15 border border-amber-200 dark:border-amber-500/30 px-3 py-2 rounded-lg">
               Hardware is <strong>Disarmed</strong>. Click <strong>Arm HW</strong> in Step 1 first before clicking <strong>Start Motor</strong>.
             </div>
@@ -274,8 +306,8 @@ export const ConveyorControlPage: React.FC<ConveyorControlPageProps> = ({
           return (
             <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5 text-xs">
               {[
-                ['Hardware Armed', d ? (d.hardware_armed ? 'YES (ARMED)' : 'NO (DISARMED)') : '—'],
-                ['Start Req / Accept', d ? `${d.motor_start_requested ? 'Yes' : 'No'} / ${d.motor_start_accepted ? 'Accepted' : 'No'}` : '—'],
+                ['ESP32 Mode', d?.operating_mode || opMode],
+                ['Local / HW Auth', opMode === 'STANDALONE' ? (standaloneEnabled ? 'LOCAL ENABLED' : 'LOCAL STOPPED') : (d?.hardware_armed ? 'HW ARMED' : 'DISARMED')],
                 ['Target / Actual RPM', d ? `${d.target_rpm.toFixed(1)} / ${d.actual_rpm.toFixed(1)}` : '0.0 / 0.0'],
                 ['Calc / Applied PWM', d ? `${d.calculated_pwm_duty}% / ${d.applied_pwm_duty}%` : '0% / 0%'],
                 ['BTS7960 R_EN / L_EN', d ? `${d.r_en_state ? 'HIGH' : 'LOW'} / ${d.l_en_state ? 'HIGH' : 'LOW'}` : 'LOW / LOW'],

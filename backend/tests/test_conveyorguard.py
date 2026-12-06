@@ -404,6 +404,9 @@ def _teardown_mock_esp32():
     runtime.hardware_demo._clear_state_to_idle()
     runtime.motor_controller.last_known_armed = False
     runtime.motor_controller.last_known_fault_latched = False
+    runtime.motor_controller.last_known_operating_mode = "STANDALONE"
+    runtime.motor_controller.last_known_standalone_enabled = False
+    runtime.motor_controller.operating_mode_confirmed = False
 
 
 def _hw_packet(**overrides):
@@ -1056,6 +1059,131 @@ def test_motor_startup_diagnostics_pwm_calibration_and_individual_overtemp():
             })
             assert ok_cal.status_code == 200
             # Restore defaults cleanly
+            client.put("/api/calibration", json=cal)
+    finally:
+        _teardown_mock_esp32()
+
+
+def test_standalone_operating_mode_protections_and_mode_switching():
+    sent = _setup_mock_esp32(connected=True)
+    try:
+        with TestClient(app) as client:
+            client.post("/api/system/reset-all")
+
+            # 1. Default ESP32 boot/telemetry in STANDALONE mode works WITHOUT website ARM_HARDWARE / HEARTBEAT,
+            #    and large heartbeat_age_ms must NOT trigger false COMM_FAILURE in STANDALONE mode.
+            standalone_run = client.post("/api/telemetry/ingest", json=_hw_packet(
+                operating_mode="STANDALONE",
+                standalone_enabled=True,
+                standalone_target_rpm=120.0,
+                armed=False,
+                commanded_rpm=120.0,
+                actual_rpm=118.4,
+                pwm_duty=74,
+                calculated_pwm_duty=74,
+                applied_pwm_duty=74,
+                r_en_state=True,
+                l_en_state=True,
+                motor_status="RUNNING",
+                system_state="NORMAL_RUNNING",
+                heartbeat_age_ms=25000,
+                hall_pulse_count=15,
+                hall_operation_established=True,
+            )).json()
+            assert standalone_run["operating_mode"] == "STANDALONE"
+            assert standalone_run["standalone_enabled"] is True
+            assert standalone_run["operational_state"] == "NORMAL"
+            assert standalone_run["security_verdict"]["detected"] is False
+            assert standalone_run["indicators"]["green_run"] is True
+            assert standalone_run["indicators"]["buzzer"] is False
+
+            # 2. Remote ARM_HARDWARE, START_MOTOR, and HARDWARE_DEMO are rejected while ESP32 is in STANDALONE mode
+            arm_blocked = client.post("/api/hardware/arm", json={"armed": True}).json()
+            assert arm_blocked["accepted"] is False
+            assert "standalone" in arm_blocked["detail"].lower()
+
+            start_blocked = client.post("/api/control/command", json={
+                "cmd": "START_MOTOR",
+                "target_rpm": 100.0,
+                "mode": "HARDWARE",
+            }).json()
+            assert start_blocked["accepted"] is False
+            assert "standalone" in start_blocked["detail"].lower()
+
+            # 3. Genuine overtemperature in STANDALONE mode still triggers protective EMERGENCY_FAULT & buzzer
+            sent.clear()
+            standalone_fault = client.post("/api/telemetry/ingest", json=_hw_packet(
+                operating_mode="STANDALONE",
+                standalone_enabled=True,
+                armed=False,
+                temperature_1=71.0,
+                temperature_2=69.5,
+                temperature=70.25,
+                temperature_difference=1.5,
+                vibration_rms=0.14,
+                commanded_rpm=120.0,
+                actual_rpm=116.0,
+                motor_status="RUNNING",
+                system_state="NORMAL_RUNNING",
+                heartbeat_age_ms=25500,
+                genuine_fault_active=False,
+                fault_latched=False,
+            )).json()
+            assert standalone_fault["operational_state"] == "MECHANICAL_FAULT"
+            assert standalone_fault["genuine_fault_active"] is True
+            assert standalone_fault["indicators"]["red_stop"] is True
+            assert standalone_fault["indicators"]["buzzer"] is True
+            assert any(c["cmd"] == "EMERGENCY_FAULT" for c in sent)
+
+            # Clear fault latch on mock ESP32 for mode switch verification
+            runtime.motor_controller.last_known_fault_latched = False
+            client.post("/api/telemetry/ingest", json=_hw_packet(
+                operating_mode="STANDALONE",
+                standalone_enabled=False,
+                armed=False,
+                commanded_rpm=0.0,
+                actual_rpm=0.0,
+                pwm_duty=0,
+                motor_status="STOPPED",
+                system_state="STOPPED",
+                fault_latched=False,
+                genuine_fault_active=False,
+                heartbeat_age_ms=26000,
+            ))
+
+            # 4. Unauthorized remote SET_OPERATING_MODE must be blocked by IDS
+            rem_mode = client.post(
+                "/api/hardware/mode",
+                json={"operating_mode": "WEBSITE_CONTROLLED"},
+                headers={"x-forwarded-for": "203.0.113.55"},
+            ).json()
+            assert rem_mode["accepted"] is False
+            assert rem_mode["blocked_by_ids"] is True
+
+            # 5. Authorized switch to WEBSITE_CONTROLLED dispatches SET_OPERATING_MODE and enforces HEARTBEAT + ARM_HARDWARE
+            sent.clear()
+            ok_mode = client.post("/api/hardware/mode", json={"operating_mode": "WEBSITE_CONTROLLED"}).json()
+            assert ok_mode["accepted"] is True
+            assert ok_mode["operating_mode"] == "WEBSITE_CONTROLLED"
+            assert any(c["cmd"] == "SET_OPERATING_MODE" and c["params"]["operating_mode"] == "WEBSITE_CONTROLLED" for c in sent)
+
+            # Missing heartbeat in WEBSITE_CONTROLLED mode IS caught as COMM_FAILURE
+            hb_lost = client.post("/api/telemetry/ingest", json=_hw_packet(
+                operating_mode="WEBSITE_CONTROLLED",
+                heartbeat_age_ms=9500,
+                motor_status="STOPPED",
+                actual_rpm=0.0,
+                commanded_rpm=0.0,
+                pwm_duty=0,
+            )).json()
+            assert hb_lost["operational_state"] == "COMM_FAILURE"
+            assert hb_lost["security_verdict"]["classification"] == "COMM_FAILURE"
+
+            # Verify standalone_target_rpm calibration roundtrip
+            cal = client.get("/api/calibration").json()
+            upd = client.put("/api/calibration", json={**cal, "standalone_target_rpm": 135.0}).json()
+            assert upd["status"] == "updated"
+            assert any(c["cmd"] == "SET_CALIBRATION" and c["params"].get("standalone_target_rpm") == 135.0 for c in sent)
             client.put("/api/calibration", json=cal)
     finally:
         _teardown_mock_esp32()

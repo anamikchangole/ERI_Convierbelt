@@ -92,7 +92,7 @@ class SafetyEngine:
             return False
         if not startup_ramp_active and (
             ml_result.get("predicted_label") != "Normal"
-            or float(ml_result.get("confidence", 0.0) or 0.0) < 0.50
+            or float(ml_result.get("confidence", 0.0) or 0.0) < 0.35
         ):
             return True
 
@@ -107,7 +107,7 @@ class SafetyEngine:
         sensor_score = float(feature_dict.get("sensor_health_score", 1.0) or 0.0)
         comm_verified = float(feature_dict.get("comm_verified", 1.0) or 0.0)
 
-        speed_nominal = startup_ramp_active or (cmd_rpm <= 5.0 and act_rpm <= 5.0) or (-0.20 <= rpm_loss <= 0.18)
+        speed_nominal = startup_ramp_active or (cmd_rpm <= 5.0 and act_rpm <= 5.0) or (-0.25 <= rpm_loss <= 0.22)
         physically_nominal = (
             sensor_score >= 1.0
             and comm_verified >= 1.0
@@ -221,6 +221,8 @@ class SafetyEngine:
             "motor_status": motor_status,
             "system_state": str(latest_doc.get("system_state") or ("RUNNING" if motor_status == "RUNNING" else "STOPPED")),
             "fault_latched": bool(latest_doc.get("fault_latched", False)),
+            "fault_reason": latest_doc.get("fault_reason"),
+            "motor_shutdown_reason": latest_doc.get("motor_shutdown_reason") or latest_doc.get("fault_reason"),
             "genuine_fault_active": bool(latest_doc.get("genuine_fault_active", False)),
             "sensor_health": latest_doc.get("sensor_health")
             or {
@@ -258,7 +260,7 @@ class SafetyEngine:
                 "corroborating_signals": mech_diag.corroborating_signals,
                 "evidence_summary": mech_diag.evidence_summary,
             }
-        elif self._is_ml_unknown_anomaly_actionable(
+        elif not telemetry.get("genuine_fault_active") and self._is_ml_unknown_anomaly_actionable(
             feature_dict, cal, ml_result, startup_ramp_active=self.mechanical_diag.in_startup_ramp
         ):
             operational_state = "MECHANICAL_FAULT"
@@ -611,7 +613,7 @@ class SafetyEngine:
                 "corroborating_signals": mech_diag.corroborating_signals,
                 "evidence_summary": mech_diag.evidence_summary,
             }
-        elif self._is_ml_unknown_anomaly_actionable(
+        elif not telemetry.get("genuine_fault_active") and self._is_ml_unknown_anomaly_actionable(
             feature_dict, cal, ml_result, startup_ramp_active=self.mechanical_diag.in_startup_ramp
         ):
             operational_state = "MECHANICAL_FAULT"
@@ -845,6 +847,8 @@ class SafetyEngine:
                     "motor_status": str(telemetry.get("motor_status", "STOPPED")),
                     "system_state": str(telemetry.get("system_state") or "STOPPED"),
                     "fault_latched": bool(telemetry.get("fault_latched", False)),
+                    "fault_reason": telemetry.get("fault_reason"),
+                    "motor_shutdown_reason": telemetry.get("motor_shutdown_reason") or telemetry.get("fault_reason"),
                     "genuine_fault_active": genuine_fault_active,
                     "comm_latency_ms": detection_latency_ms,
                     "human_label": None,

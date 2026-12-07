@@ -1636,6 +1636,55 @@ def simulation_status():
     }
 
 
+def _resolve_open_incidents_and_reset_detectors(
+    db: Database,
+    resolution_notes: str,
+    normal_running: bool = False,
+) -> List[str]:
+    """Resolve active/open incidents, reset detector windows, and clear latched dashboard state."""
+    now = utcnow()
+    open_docs = list(db["incidents"].find({"$or": [{"is_active": True}, {"resolution_status": "OPEN"}]}))
+    resolved_ids = [doc["incident_id"] for doc in open_docs if doc.get("incident_id")]
+    if resolved_ids:
+        db["incidents"].update_many(
+            {"incident_id": {"$in": resolved_ids}},
+            {
+                "$set": {
+                    "resolution_status": "RESOLVED",
+                    "is_active": False,
+                    "resolved_at": now,
+                    "updated_at": now,
+                    "resolution_notes": resolution_notes,
+                }
+            },
+        )
+        for inc_id in resolved_ids:
+            runtime.hardware_demo.mark_incident_resolved(
+                incident_id=inc_id,
+                latest_state=runtime.safety_engine.latest_state or None,
+                db=db,
+            )
+
+    runtime.safety_engine.mechanical_diag.reset()
+    runtime.safety_engine.sensor_monitor.reset()
+    if runtime.safety_engine.latest_state:
+        st = runtime.safety_engine.latest_state
+        st["operational_state"] = "NORMAL"
+        st["system_state"] = "NORMAL_RUNNING" if normal_running else "READY"
+        st["active_incident"] = None
+        st["scenario_active"] = False
+        st["scenario_name"] = None
+        st["simulated_evidence"] = None
+        st["genuine_fault_active"] = False
+        st["indicators"] = {"green_run": normal_running, "red_stop": not normal_running, "yellow_alert": False, "buzzer": False}
+        if isinstance(st.get("telemetry"), dict):
+            st["telemetry"]["fault_latched"] = False
+            st["telemetry"]["genuine_fault_active"] = False
+            st["telemetry"]["motor_status"] = "RUNNING" if normal_running else "STOPPED"
+            st["telemetry"]["system_state"] = "NORMAL_RUNNING" if normal_running else "STOPPED"
+    return resolved_ids
+
+
 @router.post("/simulator/action")
 def simulator_quick_action(req: SimulatorActionRequest, db: Database = Depends(get_db)):
     """Unified 1-click flow for Normal (30-40 RPM), Mechanical Fault (>50 RPM ramp + incident/report),
@@ -1649,6 +1698,11 @@ def simulator_quick_action(req: SimulatorActionRequest, db: Database = Depends(g
 
     wifi_cmd = None
     if action == "NORMAL":
+        resolved_ids = _resolve_open_incidents_and_reset_detectors(
+            db,
+            resolution_notes="Cleared when switching to Normal Operation (30-40 RPM).",
+            normal_running=True,
+        )
         if mode == "HARDWARE_DEMO":
             if runtime.simulator.active:
                 runtime.simulator.stop()
@@ -1661,17 +1715,34 @@ def simulator_quick_action(req: SimulatorActionRequest, db: Database = Depends(g
                     db=db,
                     arm_hardware=True,
                 )
-                return {**res, "action": action, "mode": mode}
+                return {**res, "action": action, "mode": mode, "resolved_incidents": resolved_ids}
             wifi_cmd = runtime.enqueue_wifi_command("SET_NORMAL", {"min_rpm": 30, "max_rpm": 40}, scenario="NORMAL")
+            if runtime.safety_engine.latest_state:
+                runtime.safety_engine.latest_state["hardware_demo"] = {
+                    **runtime.hardware_demo.get_status(),
+                    "wifi_connected": runtime.is_wifi_connected(),
+                    "wifi_scenario": runtime.wifi_scenario,
+                }
+                runtime.ws_hub.broadcast_threadsafe(runtime.safety_engine.latest_state)
             return {
                 "accepted": True,
                 "action": action,
                 "mode": mode,
                 "wifi_command": wifi_cmd,
+                "resolved_incidents": resolved_ids,
                 "detail": "Sent Normal Operation (30–40 RPM cycle) command to ESP32 over Wi-Fi.",
             }
         sim_st = runtime.simulator.start("NORMAL", "nominal_run", {"commanded_rpm": 35.0, "fault_latched": False})
-        return {"accepted": True, "action": action, "mode": mode, "simulation": sim_st, "detail": "Simulator started in Normal Operation (30–40 RPM cycle)."}
+        if runtime.safety_engine.latest_state:
+            runtime.ws_hub.broadcast_threadsafe(runtime.safety_engine.latest_state)
+        return {
+            "accepted": True,
+            "action": action,
+            "mode": mode,
+            "simulation": sim_st,
+            "resolved_incidents": resolved_ids,
+            "detail": "Simulator started in Normal Operation (30–40 RPM cycle).",
+        }
 
     if action == "MECHANICAL_FAULT":
         if mode == "HARDWARE_DEMO":
@@ -1705,33 +1776,6 @@ def simulator_quick_action(req: SimulatorActionRequest, db: Database = Depends(g
         }
 
     # MARK_FIXED: resolve all open/active incidents, clear latches, and return hardware/simulator to Normal
-    now = utcnow()
-    open_docs = list(db["incidents"].find({"$or": [{"is_active": True}, {"resolution_status": "OPEN"}]}))
-    resolved_ids: List[str] = []
-    for doc in open_docs:
-        inc_id = doc.get("incident_id")
-        if inc_id:
-            resolved_ids.append(inc_id)
-    if resolved_ids:
-        db["incidents"].update_many(
-            {"incident_id": {"$in": resolved_ids}},
-            {
-                "$set": {
-                    "resolution_status": "RESOLVED",
-                    "is_active": False,
-                    "resolved_at": now,
-                    "updated_at": now,
-                    "resolution_notes": "Marked fixed by operator.",
-                }
-            },
-        )
-        for inc_id in resolved_ids:
-            runtime.hardware_demo.mark_incident_resolved(
-                incident_id=inc_id,
-                latest_state=runtime.safety_engine.latest_state or None,
-                db=db,
-            )
-
     if runtime.hardware_demo.mode == "HARDWARE_DEMO" and runtime.hardware_demo.active:
         runtime.hardware_demo.stop_demo(
             latest_state=runtime.safety_engine.latest_state or None,
@@ -1751,27 +1795,18 @@ def simulator_quick_action(req: SimulatorActionRequest, db: Database = Depends(g
         if runtime.serial_manager.is_connected:
             runtime.motor_controller.validate_and_execute(cmd="RESET_FAULT", params={})
 
-    runtime.safety_engine.mechanical_diag.reset()
-    runtime.safety_engine.sensor_monitor.reset()
+    resolved_ids = _resolve_open_incidents_and_reset_detectors(
+        db,
+        resolution_notes="Marked fixed by operator.",
+        normal_running=bool(sim_st or wifi_cmd),
+    )
     if runtime.safety_engine.latest_state:
         st = runtime.safety_engine.latest_state
-        st["operational_state"] = "NORMAL"
-        st["system_state"] = "NORMAL_RUNNING" if (sim_st or wifi_cmd) else "READY"
-        st["active_incident"] = None
-        st["scenario_active"] = False
-        st["scenario_name"] = None
-        st["simulated_evidence"] = None
-        st["genuine_fault_active"] = False
-        st["indicators"] = {"green_run": True, "red_stop": False, "yellow_alert": False, "buzzer": False}
         st["hardware_demo"] = {
             **runtime.hardware_demo.get_status(),
             "wifi_connected": runtime.is_wifi_connected(),
             "wifi_scenario": runtime.wifi_scenario,
         }
-        if isinstance(st.get("telemetry"), dict):
-            st["telemetry"]["fault_latched"] = False
-            st["telemetry"]["motor_status"] = "RUNNING"
-            st["telemetry"]["system_state"] = "NORMAL_RUNNING"
         runtime.ws_hub.broadcast_threadsafe(st)
 
     return {

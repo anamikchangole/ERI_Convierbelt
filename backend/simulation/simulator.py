@@ -227,7 +227,7 @@ class SimulationEngine:
                     if self.subtype == "overspeed_above_50" and not self.params.get("fault_latched"):
                         self._sim_ramp_rpm = round(self._sim_ramp_rpm + 3.0, 1)
                         cmd_rpm = self._sim_ramp_rpm
-                        act_rpm = round(self._sim_ramp_rpm + random.uniform(0.0, 0.4), 1)
+                        act_rpm = round(self._sim_ramp_rpm + random.uniform(0.15, 0.5), 1)
                         if act_rpm > 50.0:
                             vib = (0.58 + 0.005 * (act_rpm - 50.0)) * vib_mult
                             genuine_fault = True

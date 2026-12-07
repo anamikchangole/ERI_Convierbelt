@@ -450,6 +450,7 @@ def test_hw_demo_normal_continuous_and_missing_ina226():
     try:
         with TestClient(app) as client:
             client.post("/api/system/reset-all")
+            runtime.serial_manager._last_rx_time = time.time()
             # Missing current/voltage/power fields normalized cleanly to None (never 0)
             ing = client.post("/api/telemetry/ingest", json=_hw_packet(motor_status="STOPPED", actual_rpm=0.0, commanded_rpm=0.0, system_state="READY", armed=False)).json()
             assert ing["telemetry"]["motor_current"] is None
@@ -500,6 +501,7 @@ def test_hw_demo_mechanical_fault_4s_and_two_step_recovery_both_orders():
     try:
         with TestClient(app) as client:
             client.post("/api/system/reset-all")
+            runtime.serial_manager._last_rx_time = time.time()
             client.post("/api/telemetry/ingest", json=_hw_packet(commanded_rpm=0.0, actual_rpm=0.0, motor_status="STOPPED", system_state="READY"))
             client.post("/api/hardware/arm", json={"armed": True})
 
@@ -600,6 +602,7 @@ def test_hw_demo_cyberattack_and_genuine_fault_override_and_edge_cases():
     try:
         with TestClient(app) as client:
             client.post("/api/system/reset-all")
+            runtime.serial_manager._last_rx_time = time.time()
             client.post("/api/telemetry/ingest", json=_hw_packet(commanded_rpm=0.0, actual_rpm=0.0, motor_status="STOPPED", system_state="READY"))
             client.post("/api/hardware/arm", json={"armed": True})
 
@@ -696,6 +699,7 @@ def test_recovery_rejected_on_disconnected_stale_hb_and_backend_restart_sync():
     try:
         with TestClient(app) as client:
             client.post("/api/system/reset-all")
+            runtime.serial_manager._last_rx_time = time.time()
             client.post("/api/telemetry/ingest", json=_hw_packet(commanded_rpm=0.0, actual_rpm=0.0, motor_status="STOPPED", system_state="READY"))
             client.post("/api/hardware/arm", json={"armed": True})
             client.post("/api/simulation/start", json={
@@ -938,6 +942,7 @@ def test_safety_hall_stop_distinction_and_remote_arm_block_and_speed_bounds():
             good_cal = client.put("/api/calibration", json={**cal_get, "demo_speed_reduction_factor": 0.50})
             assert good_cal.status_code == 200
 
+            runtime.safety_engine.ids_monitor._cmd_timestamps.clear()
             client.post("/api/hardware/arm", json={"armed": True})
             mech_demo = client.post("/api/simulation/start", json={
                 "mode": "HARDWARE_DEMO",
@@ -977,6 +982,7 @@ def test_recovery_rejected_on_disconnected_genuine_sensor_fault_and_rejected_res
                 commanded_rpm=0.0,
             )).json()
             inc_id = t_c["active_incident"]["incident_id"]
+            runtime.serial_manager._last_rx_time = time.time()
             client.post("/api/simulation/stop", json={"mode": "HARDWARE_DEMO"})
             rec_rej = client.patch(f"/api/incidents/{inc_id}/resolve", json={"resolution_status": "RESOLVED", "resolution_notes": "Attempt"}).json()
             assert rec_rej["hardware_demo_recovery"]["recovered"] is False
@@ -1880,3 +1886,55 @@ def test_simulator_overspeed_report_mark_fixed_and_wifi_commands():
         }).json()
         assert hw_after_sim["operational_state"] == "NORMAL"
         assert hw_after_sim["security_verdict"]["detected"] is False
+
+        # 6. Normal low-RPM (30-40 RPM) tilted-IMU packet must NOT trigger Isolation Forest false MECHANICAL_FAULT,
+        # and clicking 1. Normal Operation (HARDWARE_DEMO) clears active incidents before queuing SET_NORMAL
+        low_rpm_tilted = client.post("/api/telemetry/ingest", json={
+            "device_id": settings.device_id,
+            "source_mode": "HARDWARE",
+            "sequence": 26,
+            "commanded_rpm": 30.0,
+            "actual_rpm": 35.27,
+            "temperature": 27.3,
+            "temperature_1": 27.2,
+            "temperature_2": 27.4,
+            "vibration_rms": 0.281,
+            "acceleration_x": -5.27,
+            "acceleration_y": 0.80,
+            "acceleration_z": -7.65,
+            "pwm_duty": 24,
+            "motor_status": "RUNNING",
+        }).json()
+        assert low_rpm_tilted["operational_state"] == "NORMAL"
+        assert low_rpm_tilted["active_incident"] is None
+
+        # Even if a genuine fault created an active incident, clicking 1. Normal Operation clears it and queues SET_NORMAL
+        trip2 = client.post("/api/telemetry/ingest", json={
+            "device_id": settings.device_id,
+            "source_mode": "HARDWARE",
+            "sequence": 27,
+            "commanded_rpm": 0.0,
+            "actual_rpm": 0.0,
+            "temperature": 27.4,
+            "temperature_1": 27.3,
+            "temperature_2": 27.5,
+            "vibration_rms": 0.18,
+            "acceleration_x": -5.27,
+            "acceleration_y": 0.80,
+            "acceleration_z": -7.65,
+            "pwm_duty": 0,
+            "motor_status": "FAULT_LATCHED",
+            "fault_latched": True,
+            "genuine_fault_active": True,
+            "fault_reason": "OVERSPEED - RPM ABOVE 50",
+        }).json()
+        assert trip2["operational_state"] == "MECHANICAL_FAULT"
+        assert trip2["active_incident"] is not None
+
+        wnorm = client.post("/api/simulator/action", json={"action": "NORMAL", "mode": "HARDWARE_DEMO"}).json()
+        assert wnorm["accepted"] is True
+        assert trip2["active_incident"]["incident_id"] in wnorm["resolved_incidents"]
+        st_norm = client.get("/api/state").json()
+        assert st_norm["live"]["operational_state"] == "NORMAL"
+        polled_norm = client.get(f"/api/device/command?device_id={settings.device_id}").json()
+        assert polled_norm["command"] == "SET_NORMAL"

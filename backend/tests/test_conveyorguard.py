@@ -1855,3 +1855,28 @@ def test_simulator_overspeed_report_mark_fixed_and_wifi_commands():
         assert hw_inc_id in wfix["resolved_incidents"]
         polled_fix = client.get(f"/api/device/command?device_id={settings.device_id}").json()
         assert polled_fix["command"] == "MARK_FIXED"
+
+        # 5. Switching from SIMULATION (seq 1000+) back to HARDWARE (seq 25+) must NOT trigger Replay Attempt
+        client.post("/api/simulator/action", json={"action": "NORMAL", "mode": "SIMULATION"})
+        sim_tick = client.post("/api/simulation/step").json()
+        assert sim_tick["telemetry"]["sequence"] >= 1000
+        client.post("/api/simulation/stop")
+
+        hw_after_sim = client.post("/api/telemetry/ingest", json={
+            "device_id": settings.device_id,
+            "source_mode": "HARDWARE",
+            "sequence": 25,
+            "commanded_rpm": 35.0,
+            "actual_rpm": 34.5,
+            "temperature": 27.1,
+            "temperature_1": 27.1,
+            "temperature_2": 27.1,
+            "vibration_rms": 0.14,
+            "acceleration_x": -1.29,
+            "acceleration_y": -0.25,
+            "acceleration_z": -9.16,
+            "pwm_duty": 22,
+            "motor_status": "RUNNING",
+        }).json()
+        assert hw_after_sim["operational_state"] == "NORMAL"
+        assert hw_after_sim["security_verdict"]["detected"] is False

@@ -517,7 +517,7 @@ class SafetyEngine:
 
         # Layer 5: Cybersecurity / Communication IDS inspection
         sec_verdict = self.ids_monitor.inspect_telemetry(
-            telemetry, is_simulated_attack=simulated_attack
+            telemetry, is_simulated_attack=simulated_attack, source_mode=source_mode
         )
 
         # Layer 2: Individual sensor health monitoring (genuine physical telemetry first)

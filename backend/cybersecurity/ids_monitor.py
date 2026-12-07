@@ -49,6 +49,7 @@ class CyberSecurityMonitor:
     def __init__(self):
         self._last_cmd_seq_by_session: Dict[str, int] = {}
         self._last_telemetry_seq: Optional[int] = None
+        self._last_telemetry_seq_by_mode: Dict[str, int] = {}
         self._cmd_timestamps: Deque[float] = deque(maxlen=100)
         self._telemetry_timestamps: Deque[float] = deque(maxlen=200)
         self._seen_cmd_ids: Deque[str] = deque(maxlen=500)
@@ -58,6 +59,7 @@ class CyberSecurityMonitor:
     def reset(self) -> None:
         self._last_cmd_seq_by_session.clear()
         self._last_telemetry_seq = None
+        self._last_telemetry_seq_by_mode.clear()
         self._cmd_timestamps.clear()
         self._telemetry_timestamps.clear()
         self._seen_cmd_ids.clear()
@@ -246,6 +248,7 @@ class CyberSecurityMonitor:
         self,
         telemetry: Dict[str, Any],
         is_simulated_attack: Optional[str] = None,
+        source_mode: str = "HARDWARE",
     ) -> SecurityVerdict:
         now = time.time()
         self._telemetry_timestamps.append(now)
@@ -324,23 +327,27 @@ class CyberSecurityMonitor:
                 requires_shutdown=False,
             )
 
-        # 2. Sequence replay / jump detection on telemetry
+        # 2. Sequence replay / jump detection on telemetry (isolated per source_mode so SIMULATION 1000+ never collides with HARDWARE 1..N)
+        mode_key = str(telemetry.get("source_mode") or source_mode or "HARDWARE").upper()
         seq = telemetry.get("sequence")
         if seq is not None:
             seq_int = int(seq)
-            if self._last_telemetry_seq is not None and seq_int <= self._last_telemetry_seq:
-                # Sequence reset to <=2 is a microcontroller reboot, not replay
-                if seq_int > 2:
+            prev_seq = self._last_telemetry_seq_by_mode.get(mode_key)
+            if prev_seq is not None and seq_int <= prev_seq:
+                # Small counter (<=5) or sharp reset after a longer run is a microcontroller reboot/reconnect, not replay
+                is_reboot_reset = seq_int <= 5 or (mode_key == "HARDWARE" and prev_seq > 20 and seq_int <= 10)
+                if not is_reboot_reset:
                     return SecurityVerdict(
                         detected=True,
                         attack_type="REPLAY_ATTEMPT",
                         classification="VERIFIED_SECURITY_VIOLATION",
                         severity="HIGH",
                         blocked=True,
-                        description=f"Telemetry sequence rollback ({seq_int} <= {self._last_telemetry_seq}) indicates packet replay.",
-                        evidence={"sequence": seq_int, "previous_sequence": self._last_telemetry_seq},
+                        description=f"Telemetry sequence rollback ({seq_int} <= {prev_seq}) indicates packet replay.",
+                        evidence={"sequence": seq_int, "previous_sequence": prev_seq, "source_mode": mode_key},
                         requires_shutdown=True,
                     )
+            self._last_telemetry_seq_by_mode[mode_key] = seq_int
             self._last_telemetry_seq = seq_int
 
         # 3. Heartbeat timeout check (ONLY enforced when NOT in STANDALONE mode;
